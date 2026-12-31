@@ -6,7 +6,7 @@
     name="Antigravity.MemoryOptimizer"
     type="win32"
   />
-  <description>Windows Memory Defragmenter and Process Safety Monitor</description>
+  <description>Windows Memory and Process Safety Monitor</description>
   
   <dependency>
     <dependentAssembly>

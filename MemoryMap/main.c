@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <shlwapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wctype.h>
 
 // UI 識別碼
@@ -12,9 +13,15 @@
 #define TIMER_PROC_UPDATE  1002
 #define TIMER_CLEAR_STATUS 1003
 
+// 背景執行緒完成後通知 UI 執行緒的自訂訊息
+#define WM_APP_OPTIMIZE_DONE (WM_APP + 1) // wParam: 成功清理的行程數
+#define WM_APP_CLOSE_DONE    (WM_APP + 2) // lParam: CloseRequest*，由接收端釋放
+
 // 視窗尺寸
-#define WIN_WIDTH  850
+#define WIN_WIDTH  1040
 #define WIN_HEIGHT 720
+#define MIN_WIDTH  920
+#define MIN_HEIGHT 600
 
 // 顏色定義 (深色主題)
 #define COLOR_BG          RGB(15, 15, 18)      // 主背景：極深灰
@@ -61,7 +68,8 @@ HFONT g_FontSmall = NULL;
 MemoryStats g_Stats = {0};
 float g_MemHistory[60] = {0};
 float g_PageHistory[60] = {0};
-float g_FragHistory[60] = {0};
+float g_PageReadHistory[60] = {0}; // 硬分頁讀取 (次/秒)
+MemoryCounters g_Counters = {0};
 ProcessInfo g_AllProcesses[512] = {0};
 int g_AllProcessCount = 0;
 ProcessInfo g_FilteredProcesses[512] = {0};
@@ -72,8 +80,19 @@ HWND g_hSearchEdit = NULL;
 WCHAR g_SearchQuery[128] = L"";
 int g_Filter = FILTER_ALL;
 int g_ScrollOffset = 0;
-BOOL g_IsOptimizing = FALSE;
-WCHAR g_StatusMessage[256] = L"系統狀態：就緒。建議在記憶體吃緊時進行一鍵加速。";
+BOOL g_IsOptimizing = FALSE; // 清理或測量進行中
+
+// 實驗狀態：清理執行緒執行期間只有該執行緒讀取 targets，UI 執行緒不修改
+ExperimentRecord g_Exp = {0};
+BOOL g_ExpMeasuring = FALSE;     // 清理已完成，正在測量
+ULONGLONG g_ExpDoneTick = 0;     // 清理完成的時間
+int g_ExpTicks = 0;              // 清理完成後經過的取樣次數
+double g_ExpReadSum = 0.0;       // 開始後的硬分頁讀取累計
+int g_ReadSampleCount = 0;       // 歷史資料中有效的硬分頁讀取取樣數
+DWORD g_LastForegroundPid = 0;   // 使用者最近使用的其他程式
+ULONGLONG g_AppStartTick = 0;
+BOOL g_IsClosing = FALSE;    // 是否有行程正在背景結束中
+WCHAR g_StatusMessage[256] = L"系統狀態：就緒。可在記憶體吃緊時清理閒置行程。";
 COLORREF g_StatusColor = RGB(150, 150, 160);
 
 // 滑鼠互動狀態
@@ -84,6 +103,12 @@ int g_HoveredBtnRow = -1;    // 懸停結束按鈕的列索引
 BOOL g_OptimizeBtnHover = FALSE; // 一鍵優化按鈕懸停
 BOOL g_OptimizeBtnActive = FALSE;// 一鍵優化按鈕點擊中
 BOOL g_RefreshBtnHover = FALSE;  // 重新整理按鈕懸停
+
+// 重複使用的雙緩衝
+HDC g_BackDC = NULL;
+HBITMAP g_BackBitmap = NULL;
+HBITMAP g_BackOldBitmap = NULL;
+SIZE g_BackSize = {0, 0};
 
 // 捲軸拖曳狀態
 BOOL g_IsDraggingScroll = FALSE;
@@ -99,10 +124,8 @@ int g_RightW = 0;
 int g_CardY = 0;
 int g_CardH = 0;
 int g_CardW = 0;
-int g_ChartX = 0;
-int g_ChartY = 0;
-int g_ChartW = 0;
-int g_ChartH = 0;
+int g_CardGap = 0;
+int g_StatusY = 0;
 int g_OptX = 0;
 int g_OptY = 0;
 int g_OptW = 0;
@@ -194,21 +217,20 @@ void UpdateLayout(HWND hwnd) {
     g_AvailableW = max(0, width - g_Padding * 2);
     int gap = Scale(15);
 
-    // 左右寬度平均分配
-    int halfW = (g_AvailableW - gap) / 2;
-    g_LeftW = max(Scale(260), halfW);
+    // 左欄 38%，其餘留給欄位較多的行程清單
+    g_LeftW = max(Scale(260), (int)(g_AvailableW * 0.38));
     g_RightW = max(Scale(260), g_AvailableW - g_LeftW - gap);
     g_RightX = g_Padding + g_LeftW + gap;
 
-    g_CardY = Scale(60);
-    int availableLeftHeight = height - g_CardY - g_Padding;
-    g_CardH = max(Scale(160), (availableLeftHeight - gap * 2) / 3);
-    g_CardW = g_LeftW;
+    // 視窗底部保留給狀態列
+    int bottomReserve = Scale(38);
+    g_StatusY = height - Scale(28);
 
-    g_ChartX = g_Padding;
-    g_ChartY = g_CardY + g_CardH * 3 + gap * 3;
-    g_ChartW = g_LeftW;
-    g_ChartH = 0; // 不再使用單一綜合大圖板，改為每張卡片下方迷你走勢圖
+    g_CardY = Scale(60);
+    g_CardGap = gap;
+    int availableLeftHeight = height - g_CardY - bottomReserve;
+    g_CardH = max(Scale(120), (availableLeftHeight - gap * 2) / 3);
+    g_CardW = g_LeftW;
 
     g_OptW = min(Scale(420), g_RightW - Scale(20));
     g_OptH = max(Scale(40), Scale(42));
@@ -225,7 +247,7 @@ void UpdateLayout(HWND hwnd) {
     int searchMinW = Scale(140);
     int searchMargin = Scale(10);
     int maxSearchX = g_RefX - searchMinW - searchMargin;
-    int tabTotalMax = min(max(0, maxSearchX - g_ListX - Scale(12)), (int)(g_RightW * 0.7));
+    int tabTotalMax = max(0, maxSearchX - g_ListX - Scale(12) - Scale(8) * 3); // 扣除分頁間距
     for (int i = 0; i < 4; i++) g_TabWArr[i] = tabTotalMax / 4;
     g_SearchW = searchMinW;
     g_SearchX = g_RefX - g_SearchW - searchMargin;
@@ -241,7 +263,7 @@ void UpdateLayout(HWND hwnd) {
         g_ListY = g_TabY + g_TabH + gap + Scale(26);
     }
     g_ListW = g_RightW - Scale(20);
-    g_ListH = max(Scale(180), height - g_ListY - g_Padding);
+    g_ListH = max(Scale(180), height - g_ListY - bottomReserve);
     g_RowH = max(Scale(40), height / 18);
 
     // 調整搜尋框位置
@@ -258,6 +280,7 @@ void RefreshData(HWND hwnd) {
 
     // 載入行程清單
     g_AllProcessCount = GetProcessList(g_AllProcesses, 512);
+    SortProcessesByMemory(g_AllProcesses, g_AllProcessCount);
 
     // 套用篩選
     ApplyFilterAndSearch();
@@ -290,31 +313,86 @@ void DrawTextHelper(HDC hdc, const WCHAR* text, int x, int y, int w, int h, HFON
     DrawTextW(hdc, text, -1, &rect, alignFlags);
 }
 
-// 視窗客製化繪製 (雙緩衝)
-void OnPaint(HWND hwnd, HDC hdc) {
-    RECT rect;
-    GetClientRect(hwnd, &rect);
-    int width = rect.right;
-    int height = rect.bottom;
+// 依歷史最大值選擇圖表上限，至少 100，避免少量讀取看起來像尖峰
+int GetChartMax(const float* history) {
+    float peak = 0.0f;
+    for (int i = 0; i < 60; i++) if (history[i] > peak) peak = history[i];
+    int limit = 100;
+    while (limit < peak && limit < 100000000) limit *= 2;
+    return limit;
+}
 
-    // 建立雙緩衝 DC
-    HDC hdcMem = CreateCompatibleDC(hdc);
-    HBITMAP hbmMem = CreateCompatibleBitmap(hdc, width, height);
-    HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmMem);
+// 繪製 60 秒趨勢圖 (數值範圍 0 到 maxValue，unit 為刻度單位)
+void DrawTrendChart(HDC hdc, int x, int y, int w, int h, const float* history, COLORREF lineColor, int maxValue, const WCHAR* unit) {
+    DrawRoundedRect(hdc, x, y, w, h, Scale(3), Scale(3), RGB(24, 30, 38), COLOR_CARD_BORDER, 1);
 
-    // 1. 填滿主背景
-    HBRUSH hBgBrush = CreateSolidBrush(COLOR_BG);
-    FillRect(hdcMem, &rect, hBgBrush);
-    DeleteObject(hBgBrush);
+    int plotLeft = x + Scale(8);
+    int plotRight = x + w - Scale(8);
+    int plotTop = y + Scale(8);
+    int plotBottom = y + h - Scale(8);
+    int plotHeight = plotBottom - plotTop;
+    int plotWidth = plotRight - plotLeft;
+    // 依高度調整刻度密度，避免標籤重疊
+    int tickStep = (plotHeight >= Scale(130)) ? 10 : ((plotHeight >= Scale(60)) ? 25 : 50);
 
-    // === 標題列繪製 ===
-    DrawTextHelper(hdcMem, L"管理員模式運行", Scale(20), Scale(15), Scale(600), Scale(30), g_FontTitle, COLOR_TEXT_PRI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // 座標軸
+    HPEN hAxisPen = CreatePen(PS_SOLID, 1, COLOR_TEXT_MUTED);
+    HPEN hOldPen = (HPEN)SelectObject(hdc, hAxisPen);
+    MoveToEx(hdc, plotLeft, plotTop, NULL);
+    LineTo(hdc, plotLeft, plotBottom);
+    LineTo(hdc, plotRight, plotBottom);
 
+    // 格線
+    HPEN hGridPen = CreatePen(PS_DOT, 1, RGB(64, 64, 72));
+    SelectObject(hdc, hGridPen);
+    SetBkMode(hdc, TRANSPARENT);
+    for (int tick = tickStep; tick < 100; tick += tickStep) {
+        int tickY = plotBottom - (plotHeight * tick) / 100;
+        MoveToEx(hdc, plotLeft, tickY, NULL);
+        LineTo(hdc, plotRight, tickY);
+    }
+    for (int sec = 0; sec <= 60; sec += 10) {
+        int tickX = plotLeft + (plotWidth * sec) / 60;
+        MoveToEx(hdc, tickX, plotTop, NULL);
+        LineTo(hdc, tickX, plotBottom);
+    }
+
+    // 刻度文字
+    WCHAR label[24];
+    for (int sec = 0; sec <= 60; sec += 10) {
+        int tickX = plotLeft + (plotWidth * sec) / 60;
+        swprintf(label, 24, L"%ds", sec);
+        DrawTextHelper(hdc, label, tickX - Scale(20), plotBottom + Scale(2), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_CENTER | DT_TOP | DT_SINGLELINE);
+    }
+    for (int tick = 0; tick <= 100; tick += tickStep) {
+        int tickY = plotBottom - (plotHeight * tick) / 100;
+        swprintf(label, 24, L"%d%ls", (int)((LONGLONG)maxValue * tick / 100), unit);
+        DrawTextHelper(hdc, label, plotLeft - Scale(2), tickY - Scale(7), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 趨勢線
+    HPEN hLinePen = CreatePen(PS_SOLID, 2, lineColor);
+    SelectObject(hdc, hLinePen);
+    for (int i = 0; i < 60; i++) {
+        int px = plotLeft + (i * plotWidth) / 59;
+        int py = plotBottom - (int)((history[i] * plotHeight) / (float)maxValue);
+        if (i == 0) MoveToEx(hdc, px, py, NULL);
+        else LineTo(hdc, px, py);
+    }
+
+    SelectObject(hdc, hOldPen);
+    DeleteObject(hLinePen);
+    DeleteObject(hGridPen);
+    DeleteObject(hAxisPen);
+}
+
+// 繪製左側三張資訊卡片
+void DrawCards(HDC hdcMem) {
     // === 三大核心儀表板卡片 (動態佈局) ===
     int cardY = g_CardY;
     int cardH = g_CardH;
     int cardW = g_CardW;
-    int cardGap = Scale(30);
+    int cardGap = g_CardGap;
 
     // --- 卡片 1：實體記憶體 ---
     int card1X = g_Padding;
@@ -365,224 +443,60 @@ void OnPaint(HWND hwnd, HDC hdc) {
         DrawRoundedRect(hdcMem, card2X + Scale(15), card2Y + cardH - Scale(18), fillW2, barH, Scale(4), Scale(4), COLOR_ACCENT, 0, 0);
     }
 
-    // --- 卡片 3：碎片化估計 ---
+    // --- 卡片 3：硬分頁讀取與實體記憶體組成 ---
     DrawRoundedRect(hdcMem, card3X, card3Y, card3W, cardH, Scale(8), Scale(8), COLOR_CARD, COLOR_CARD_BORDER, 1);
-    DrawTextHelper(hdcMem, L"記憶體碎片化分數", card3X + Scale(15), card3Y + Scale(12), card3W - Scale(30), Scale(20), g_FontHeader, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE);
+    DrawTextHelper(hdcMem, L"硬分頁讀取 / 記憶體組成", card3X + Scale(15), card3Y + Scale(12), card3W - Scale(30), Scale(20), g_FontHeader, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE);
 
-    swprintf(buf, 128, L"%.1f%%", g_Stats.fragmentationScore);
-    DrawTextHelper(hdcMem, buf, card3X + card3W - Scale(70), card3Y + Scale(12), Scale(55), Scale(20), g_FontHeader, COLOR_ACCENT, DT_RIGHT | DT_SINGLELINE);
+    if (g_Counters.pageReadsValid) swprintf(buf, 128, L"%.0f 次/秒", g_Counters.pageReadsPerSec);
+    else wcscpy(buf, L"--");
+    DrawTextHelper(hdcMem, buf, card3X + card3W - Scale(115), card3Y + Scale(12), Scale(100), Scale(20), g_FontHeader, COLOR_ACCENT, DT_RIGHT | DT_SINGLELINE);
 
-    COLORREF fragColor;
-    const WCHAR* fragLevel;
-    if (g_Stats.fragmentationScore > 50.0) {
-        fragColor = COLOR_CRITICAL;
-        fragLevel = L"狀態：重度碎片化 (建議加速)";
-    } else if (g_Stats.fragmentationScore > 25.0) {
-        fragColor = COLOR_CAUTION;
-        fragLevel = L"狀態：中度碎片化";
+    int bar3X = card3X + Scale(15);
+    int bar3Y = card3Y + cardH - Scale(18);
+    DrawRoundedRect(hdcMem, bar3X, bar3Y, barW, barH, Scale(4), Scale(4), RGB(40, 40, 50), 0, 0);
+    if (g_Counters.compositionValid && g_Stats.totalPhys > 0) {
+        // 使用中 = 總量扣除待命、已修改與空閒
+        ULONGLONG others = g_Counters.standbyBytes + g_Counters.modifiedBytes + g_Counters.freeBytes;
+        const struct { const WCHAR* name; ULONGLONG bytes; COLORREF color; } parts[4] = {
+            { L"使用中", g_Stats.totalPhys > others ? g_Stats.totalPhys - others : 0, COLOR_ACCENT },
+            { L"已修改", g_Counters.modifiedBytes, COLOR_CAUTION },
+            { L"待命", g_Counters.standbyBytes, COLOR_SAFE },
+            { L"空閒", g_Counters.freeBytes, COLOR_TEXT_SEC }
+        };
+        int textX = bar3X;
+        ULONGLONG sum = 0;
+        for (int i = 0; i < 4; i++) {
+            // 分段長條，文字顏色即為圖例
+            int segLeft = bar3X + (int)((double)barW * sum / g_Stats.totalPhys);
+            sum += parts[i].bytes;
+            int segRight = min(bar3X + barW, bar3X + (int)((double)barW * sum / g_Stats.totalPhys));
+            RECT seg = {segLeft, bar3Y, segRight, bar3Y + barH};
+            HBRUSH hSegBrush = CreateSolidBrush(parts[i].color);
+            FillRect(hdcMem, &seg, hSegBrush);
+            DeleteObject(hSegBrush);
+
+            swprintf(buf, 128, L"%ls %.1f%ls", parts[i].name, (double)parts[i].bytes / (1024.0 * 1024.0 * 1024.0), i == 3 ? L" GB" : L"");
+            DrawTextHelper(hdcMem, buf, textX, card3Y + Scale(35), bar3X + barW - textX, Scale(20), g_FontNormal, parts[i].color, DT_LEFT | DT_SINGLELINE);
+            SIZE textSize;
+            GetTextExtentPoint32W(hdcMem, buf, (int)wcslen(buf), &textSize);
+            textX += textSize.cx + Scale(8);
+        }
     } else {
-        fragColor = COLOR_SAFE;
-        fragLevel = L"狀態：極佳 (碎片率低)";
-    }
-    DrawTextHelper(hdcMem, fragLevel, card3X + Scale(15), card3Y + Scale(35), card3W - Scale(30), Scale(20), g_FontNormal, fragColor, DT_LEFT | DT_SINGLELINE);
-
-    int barW3 = card3W - Scale(30);
-    DrawRoundedRect(hdcMem, card3X + Scale(15), card3Y + cardH - Scale(18), barW3, barH, Scale(4), Scale(4), RGB(40, 40, 50), 0, 0);
-    int fillW3 = (int)((double)barW3 * (g_Stats.fragmentationScore / 100.0));
-    if (fillW3 > 0) {
-        DrawRoundedRect(hdcMem, card3X + Scale(15), card3Y + cardH - Scale(18), fillW3, barH, Scale(4), Scale(4), fragColor, 0, 0);
+        DrawTextHelper(hdcMem, L"無法取得 Windows 記憶體效能計數器", bar3X, card3Y + Scale(35), barW, Scale(20), g_FontNormal, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
     }
 
-    // === 各項歷史趨勢（分別對應每張卡片下方） ===
-    int miniChartH = min(Scale(200), cardH - Scale(40));
-    miniChartH = max(miniChartH, Scale(100));
-    int miniChartX = card1X + Scale(15);
-    int miniChartW = barW;
-    int miniBorder = Scale(3);
+    // === 各項歷史趨勢：位於卡片文字下方、進度條上方 ===
+    int chartTop = Scale(58);
+    int chartH = max(Scale(30), cardH - Scale(18) - Scale(14) - chartTop);
+    int chartX = g_Padding + Scale(15);
+    DrawTrendChart(hdcMem, chartX, cardY + chartTop, barW, chartH, g_MemHistory, COLOR_ACCENT, 100, L"%");
+    DrawTrendChart(hdcMem, chartX, card2Y + chartTop, barW, chartH, g_PageHistory, COLOR_ACCENT_HOV, 100, L"%");
+    DrawTrendChart(hdcMem, chartX, card3Y + chartTop, barW, chartH, g_PageReadHistory, COLOR_CAUTION, GetChartMax(g_PageReadHistory), L"");
 
-    // 卡片 1：記憶體歷史
-    int miniChartGap = Scale(14);
-    int memTrendY = barY - miniChartGap - miniChartH;
-    DrawRoundedRect(hdcMem, miniChartX, memTrendY, miniChartW, miniChartH, miniBorder, miniBorder, RGB(24, 30, 38), COLOR_CARD_BORDER, 1);
-    int plotLeft = miniChartX + Scale(8);
-    int plotRight = miniChartX + miniChartW - Scale(8);
-    int plotBottom = memTrendY + miniChartH - Scale(8);
-    int plotTop = memTrendY + Scale(8);
-    int plotHeight = plotBottom - plotTop;
-    int plotWidth = plotRight - plotLeft;
+}
 
-    // 繪製座標軸線與刻度數字
-    HPEN hAxisPen = CreatePen(PS_SOLID, 1, COLOR_TEXT_MUTED);
-    HPEN hOldAxisPen = (HPEN)SelectObject(hdcMem, hAxisPen);
-    MoveToEx(hdcMem, plotLeft, plotTop, NULL);
-    LineTo(hdcMem, plotLeft, plotBottom);
-    LineTo(hdcMem, plotRight, plotBottom);
-    SelectObject(hdcMem, hOldAxisPen);
-    DeleteObject(hAxisPen);
-
-    HPEN hGridPen = CreatePen(PS_DOT, 1, RGB(64, 64, 72));
-    HPEN hOldGridPen = (HPEN)SelectObject(hdcMem, hGridPen);
-    for (int tick = 10; tick < 100; tick += 10) {
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        MoveToEx(hdcMem, plotLeft, tickY, NULL);
-        LineTo(hdcMem, plotRight, tickY);
-    }
-    for (int sec = 0; sec <= 60; sec += 10) {
-        int tickX = plotLeft + (plotWidth * sec) / 60;
-        MoveToEx(hdcMem, tickX, plotTop, NULL);
-        LineTo(hdcMem, tickX, plotBottom);
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%ds", sec);
-        DrawTextHelper(hdcMem, tickLabel, tickX - Scale(12), plotBottom + Scale(2), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_CENTER | DT_TOP | DT_SINGLELINE);
-    }
-    SelectObject(hdcMem, hOldGridPen);
-    DeleteObject(hGridPen);
-
-    for (int tick = 0; tick <= 100; tick += 10) {
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%d%%", tick);
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        DrawTextHelper(hdcMem, tickLabel, plotLeft - Scale(2), tickY - Scale(7), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    HPEN hMemPen = CreatePen(PS_SOLID, 2, COLOR_ACCENT);
-    HPEN hOldMemPen = (HPEN)SelectObject(hdcMem, hMemPen);
-    for (int i = 0; i < 60; i++) {
-        int px = plotLeft + (i * plotWidth) / 59;
-        int py = plotBottom - (int)((g_MemHistory[i] * plotHeight) / 100.0f);
-        if (i == 0) MoveToEx(hdcMem, px, py, NULL);
-        else LineTo(hdcMem, px, py);
-    }
-    SelectObject(hdcMem, hOldMemPen);
-    DeleteObject(hMemPen);
-    DrawTextHelper(hdcMem, L"記憶體趨勢", miniChartX, memTrendY - Scale(18), miniChartW, Scale(16), g_FontSmall, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE);
-
-    // 卡片 2：分頁檔歷史
-    int pageMiniChartX = card2X + Scale(15);
-    int pageBarY = card2Y + cardH - Scale(18);
-    int pageTrendY = pageBarY - miniChartGap - miniChartH;
-    DrawRoundedRect(hdcMem, pageMiniChartX, pageTrendY, miniChartW, miniChartH, miniBorder, miniBorder, RGB(24, 30, 38), COLOR_CARD_BORDER, 1);
-    HPEN hPageLinePen = CreatePen(PS_SOLID, 1, RGB(56, 189, 248));
-    HPEN hOldPageLinePen = (HPEN)SelectObject(hdcMem, hPageLinePen);
-    plotLeft = pageMiniChartX + Scale(8);
-    plotRight = pageMiniChartX + miniChartW - Scale(8);
-    plotBottom = pageTrendY + miniChartH - Scale(8);
-    plotTop = pageTrendY + Scale(8);
-    plotHeight = plotBottom - plotTop;
-    plotWidth = plotRight - plotLeft;
-
-    HPEN hPageAxisPen = CreatePen(PS_SOLID, 1, COLOR_TEXT_MUTED);
-    HPEN hOldPageAxisPen = (HPEN)SelectObject(hdcMem, hPageAxisPen);
-    MoveToEx(hdcMem, plotLeft, plotTop, NULL);
-    LineTo(hdcMem, plotLeft, plotBottom);
-    LineTo(hdcMem, plotRight, plotBottom);
-    SelectObject(hdcMem, hOldPageAxisPen);
-    DeleteObject(hPageAxisPen);
-
-    HPEN hPageGridPen = CreatePen(PS_DOT, 1, RGB(64, 64, 72));
-    HPEN hOldPageGridPen = (HPEN)SelectObject(hdcMem, hPageGridPen);
-    for (int tick = 10; tick < 100; tick += 10) {
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        MoveToEx(hdcMem, plotLeft, tickY, NULL);
-        LineTo(hdcMem, plotRight, tickY);
-    }
-    for (int sec = 0; sec <= 60; sec += 10) {
-        int tickX = plotLeft + (plotWidth * sec) / 60;
-        MoveToEx(hdcMem, tickX, plotTop, NULL);
-        LineTo(hdcMem, tickX, plotBottom);
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%ds", sec);
-        DrawTextHelper(hdcMem, tickLabel, tickX - Scale(12), plotBottom + Scale(2), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_CENTER | DT_TOP | DT_SINGLELINE);
-    }
-    SelectObject(hdcMem, hOldPageGridPen);
-    DeleteObject(hPageGridPen);
-
-    for (int tick = 0; tick <= 100; tick += 10) {
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%d%%", tick);
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        DrawTextHelper(hdcMem, tickLabel, plotLeft - Scale(2), tickY - Scale(7), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    SelectObject(hdcMem, hOldPageLinePen);
-    DeleteObject(hPageLinePen);
-
-    HPEN hPagePen = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
-    HPEN hOldPagePen = (HPEN)SelectObject(hdcMem, hPagePen);
-    for (int i = 0; i < 60; i++) {
-        int px = plotLeft + (i * plotWidth) / 59;
-        int py = plotBottom - (int)((g_PageHistory[i] * plotHeight) / 100.0f);
-        if (i == 0) MoveToEx(hdcMem, px, py, NULL);
-        else LineTo(hdcMem, px, py);
-    }
-    SelectObject(hdcMem, hOldPagePen);
-    DeleteObject(hPagePen);
-    DrawTextHelper(hdcMem, L"分頁檔趨勢", pageMiniChartX, pageTrendY - Scale(18), miniChartW, Scale(16), g_FontSmall, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE);
-
-    // 卡片 3：碎片化歷史
-    int fragMiniChartX = card3X + Scale(15);
-    int fragMiniChartW = miniChartW;
-    int fragBarY = card3Y + cardH - Scale(18);
-    int fragTrendY = fragBarY - miniChartGap - miniChartH;
-    DrawRoundedRect(hdcMem, fragMiniChartX, fragTrendY, fragMiniChartW, miniChartH, miniBorder, miniBorder, RGB(24, 30, 38), COLOR_CARD_BORDER, 1);
-    HPEN hFragLinePen = CreatePen(PS_SOLID, 1, COLOR_CAUTION);
-    HPEN hOldFragLinePen = (HPEN)SelectObject(hdcMem, hFragLinePen);
-    plotLeft = fragMiniChartX + Scale(8);
-    plotRight = fragMiniChartX + fragMiniChartW - Scale(8);
-    plotBottom = fragTrendY + miniChartH - Scale(8);
-    plotTop = fragTrendY + Scale(8);
-    plotHeight = plotBottom - plotTop;
-    plotWidth = plotRight - plotLeft;
-
-    HPEN hFragAxisPen = CreatePen(PS_SOLID, 1, COLOR_TEXT_MUTED);
-    HPEN hOldFragAxisPen = (HPEN)SelectObject(hdcMem, hFragAxisPen);
-    MoveToEx(hdcMem, plotLeft, plotTop, NULL);
-    LineTo(hdcMem, plotLeft, plotBottom);
-    LineTo(hdcMem, plotRight, plotBottom);
-    SelectObject(hdcMem, hOldFragAxisPen);
-    DeleteObject(hFragAxisPen);
-
-    HPEN hFragGridPen = CreatePen(PS_DOT, 1, RGB(64, 64, 72));
-    HPEN hOldFragGridPen = (HPEN)SelectObject(hdcMem, hFragGridPen);
-    for (int tick = 10; tick < 100; tick += 10) {
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        MoveToEx(hdcMem, plotLeft, tickY, NULL);
-        LineTo(hdcMem, plotRight, tickY);
-    }
-    for (int sec = 0; sec <= 60; sec += 10) {
-        int tickX = plotLeft + (plotWidth * sec) / 60;
-        MoveToEx(hdcMem, tickX, plotTop, NULL);
-        LineTo(hdcMem, tickX, plotBottom);
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%ds", sec);
-        DrawTextHelper(hdcMem, tickLabel, tickX - Scale(12), plotBottom + Scale(2), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_CENTER | DT_TOP | DT_SINGLELINE);
-    }
-    SelectObject(hdcMem, hOldFragGridPen);
-    DeleteObject(hFragGridPen);
-
-    for (int tick = 0; tick <= 100; tick += 10) {
-        WCHAR tickLabel[8];
-        swprintf(tickLabel, 8, L"%d%%", tick);
-        int tickY = plotBottom - (plotHeight * tick) / 100;
-        DrawTextHelper(hdcMem, tickLabel, plotLeft - Scale(2), tickY - Scale(7), Scale(40), Scale(14), g_FontSmall, COLOR_TEXT_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    SelectObject(hdcMem, hOldFragLinePen);
-    DeleteObject(hFragLinePen);
-
-    HPEN hFragPen = CreatePen(PS_SOLID, 2, COLOR_CAUTION);
-    HPEN hOldFragPen = (HPEN)SelectObject(hdcMem, hFragPen);
-    for (int i = 0; i < 60; i++) {
-        int px = plotLeft + (i * plotWidth) / 59;
-        int py = plotBottom - (int)((g_FragHistory[i] * plotHeight) / 100.0f);
-        if (i == 0) MoveToEx(hdcMem, px, py, NULL);
-        else LineTo(hdcMem, px, py);
-    }
-    SelectObject(hdcMem, hOldFragPen);
-    DeleteObject(hFragPen);
-    DrawTextHelper(hdcMem, L"碎片化趨勢", fragMiniChartX, fragTrendY - Scale(18), fragMiniChartW, Scale(16), g_FontSmall, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE);
-
-    // === 控制區域 (按鈕置中並隨寬度調整) ===
+// 繪製右側控制區：按鈕、篩選分頁與搜尋框背景
+void DrawControls(HDC hdcMem) {
     int optW = g_OptW;
     int optH = g_OptH;
     int optX = g_OptX;
@@ -592,7 +506,15 @@ void OnPaint(HWND hwnd, HDC hdc) {
                       (g_OptimizeBtnActive ? COLOR_ACCENT_ACT : 
                       (g_OptimizeBtnHover ? COLOR_ACCENT_HOV : COLOR_ACCENT));
     DrawRoundedRect(hdcMem, optX, optY, optW, optH, Scale(21), Scale(21), btnFill, 0, 0);
-    DrawTextHelper(hdcMem, g_IsOptimizing ? L"正在全力優化系統記憶體..." : L"立即進行一鍵加速與碎片整理", 
+    WCHAR btnText[64] = L"清理閒置的大型行程";
+    if (g_ExpMeasuring) {
+        int elapsed = (int)((GetTickCount64() - g_ExpDoneTick) / 1000);
+        swprintf(btnText, 64, L"測量中，剩餘 %d 秒", max(0, MEASURE_SECONDS - elapsed));
+    } else if (g_IsOptimizing) {
+        wcscpy(btnText, L"正在清理...");
+    }
+    DrawTextHelper(hdcMem, btnText,
+
                    optX, optY, optW, optH, g_FontHeader, COLOR_TEXT_PRI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // 重新整理按鈕 (靠右)
@@ -604,14 +526,12 @@ void OnPaint(HWND hwnd, HDC hdc) {
     DrawRoundedRect(hdcMem, refX, refY, refW, refH, Scale(8), Scale(8), refFill, COLOR_CARD_BORDER, 1);
     DrawTextHelper(hdcMem, L"↻", refX, refY - Scale(1), refW, refH, g_FontTitle, COLOR_TEXT_PRI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // 狀態橫幅 (動態寬度)
-    DrawTextHelper(hdcMem, g_StatusMessage, g_Padding, g_ChartY + g_ChartH + Scale(12), g_LeftW, Scale(18), g_FontNormal, g_StatusColor, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
     // === 行程清單區段標題與分頁 ===
+    int sepY = g_ListY - Scale(31);
     HPEN hSepPen = CreatePen(PS_SOLID, 1, COLOR_LIST_SEP);
     HPEN hOldSepPen = (HPEN)SelectObject(hdcMem, hSepPen);
-    MoveToEx(hdcMem, g_Padding, optY + optH + Scale(40), NULL);
-    LineTo(hdcMem, g_Padding + g_AvailableW, optY + optH + Scale(40));
+    MoveToEx(hdcMem, g_ListX, sepY, NULL);
+    LineTo(hdcMem, g_ListX + g_ListW, sepY);
     SelectObject(hdcMem, hOldSepPen);
     DeleteObject(hSepPen);
 
@@ -639,24 +559,26 @@ void OnPaint(HWND hwnd, HDC hdc) {
     int searchBoxY = g_TabY + (g_TabH - Scale(26)) / 2;
     COLORREF searchBg = RGB(48, 52, 64);
     DrawRoundedRect(hdcMem, g_SearchX, searchBoxY, g_SearchW, Scale(26), Scale(6), Scale(6), searchBg, COLOR_CARD_BORDER, 1);
+}
 
+// 繪製行程清單 (標題列、可見的列與捲軸)
+void DrawProcessList(HDC hdcMem) {
     // === 行程清單標題列 ===
     int listHeaderY = g_ListY - Scale(26);
     int listHeaderH = Scale(18);
-    // 分欄寬度按比例分配
-    // 調整欄位比例，優先保留第一欄名稱空間
-    int col1W = (int)(g_ListW * 0.36);
-    int col2W = (int)(g_ListW * 0.12);
-    int col3W = (int)(g_ListW * 0.10);
-    int col4W = g_ListW - (col1W + col2W + col3W) - Scale(60); // 留一些空間給動作欄
+    // 右側欄位內容長度固定，使用固定寬度；剩餘空間全部給名稱欄
+    int col2W = Scale(80);
+    int col3W = Scale(104);
+    int col4W = Scale(72);
+    int actionX = g_ListX + g_ListW - Scale(75);
+    int col4X = actionX - col4W;
+    int col3X = col4X - col3W;
+    int col2X = col3X - col2W;
     int col1X = g_ListX + Scale(10);
-    int col2X = col1X + col1W + Scale(10);
-    int col3X = col2X + col2W + Scale(10);
-    int col4X = col3X + col3W + Scale(10);
-    int actionX = g_ListX + g_ListW - Scale(80);
+    int col1W = col2X - col1X;
 
     DrawTextHelper(hdcMem, L"行程名稱 (PID)", col1X, listHeaderY, col1W, listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
-    DrawTextHelper(hdcMem, L"實體記憶體", col2X, listHeaderY, col2W, listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
+    DrawTextHelper(hdcMem, L"實體記憶體 ▼", col2X, listHeaderY, col2W, listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
     DrawTextHelper(hdcMem, L"安全等級", col3X, listHeaderY, col3W, listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
     DrawTextHelper(hdcMem, L"運行時長", col4X, listHeaderY, col4W, listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_SINGLELINE);
     DrawTextHelper(hdcMem, L"操作", actionX, listHeaderY, Scale(60), listHeaderH, g_FontSmall, COLOR_TEXT_MUTED, DT_CENTER | DT_SINGLELINE);
@@ -668,12 +590,16 @@ void OnPaint(HWND hwnd, HDC hdc) {
     int listH = g_ListH;
     int rowH = g_RowH;
 
-    HRGN hRgn = CreateRectRgn(listX, listY, listX + listW, listY + listH);
-    SelectClipRgn(hdcMem, hRgn);
+    // 在既有的重繪範圍內再限制於清單區域
+    int savedDC = SaveDC(hdcMem);
+    IntersectClipRect(hdcMem, listX, listY, listX + listW, listY + listH);
 
-    for (int i = 0; i < g_FilteredProcessCount; i++) {
+    int firstRow = max(0, g_ScrollOffset / rowH);
+    int lastRow = min(g_FilteredProcessCount - 1, (g_ScrollOffset + listH) / rowH);
+    for (int i = firstRow; i <= lastRow; i++) {
         int rowY = listY + i * rowH - g_ScrollOffset;
-        if (rowY + rowH < listY || rowY > listY + listH) continue;
+        RECT rowBounds = {listX, rowY, listX + listW, rowY + rowH};
+        if (!RectVisible(hdcMem, &rowBounds)) continue; // 不在重繪範圍內
 
         ProcessInfo* proc = &g_FilteredProcesses[i];
         BOOL isRowHover = (g_HoveredRow == i);
@@ -707,16 +633,9 @@ void OnPaint(HWND hwnd, HDC hdc) {
         if (proc->name[0] != L'\0') initial[0] = towupper(proc->name[0]);
         DrawTextHelper(hdcMem, initial, iconX, iconY - Scale(1), iconD, iconD, g_FontHeader, COLOR_TEXT_PRI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        WCHAR nameBuf[256];
-        swprintf(nameBuf, 256, L"%s", proc->name);
         int nameX = iconX + iconD + Scale(10);
-        int nameW = col1W - (iconD + Scale(30));
-        if (nameW < Scale(80)) nameW = Scale(80); // 最小寬度避免過度壓縮
-        // 確保名稱欄不會超過欄位右邊界
-        int nameMaxW = (col1X + col1W) - nameX - Scale(10);
-        if (nameMaxW < Scale(40)) nameMaxW = Scale(40);
-        if (nameW > nameMaxW) nameW = nameMaxW;
-        DrawTextHelper(hdcMem, nameBuf, nameX, rowY + Scale(8), nameW, Scale(18), g_FontHeader, COLOR_TEXT_PRI, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        int nameW = max(Scale(40), col2X - nameX - Scale(10));
+        DrawTextHelper(hdcMem, proc->name, nameX, rowY + Scale(8), nameW, Scale(18), g_FontHeader, COLOR_TEXT_PRI, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         
         WCHAR pidBuf[64];
         swprintf(pidBuf, 64, L"PID: %u", proc->pid);
@@ -726,18 +645,16 @@ void OnPaint(HWND hwnd, HDC hdc) {
         WCHAR memBuf[64];
         if (memMB >= 1024.0) swprintf(memBuf, 64, L"%.2f GB", memMB / 1024.0);
         else swprintf(memBuf, 64, L"%.1f MB", memMB);
-        DrawTextHelper(hdcMem, memBuf, col2X + Scale(6), rowY + (rowH - Scale(18)) / 2, col2W - Scale(12), Scale(18), g_FontNormal, COLOR_TEXT_PRI, DT_LEFT | DT_SINGLELINE);
+        DrawTextHelper(hdcMem, memBuf, col2X, rowY + (rowH - Scale(18)) / 2, col2W, Scale(18), g_FontNormal, COLOR_TEXT_PRI, DT_LEFT | DT_SINGLELINE);
 
         COLORREF labelCol = badgeBorder;
         const WCHAR* labelText = (proc->safety == SAFETY_CRITICAL) ? L"● 核心不可關閉" : 
                                 ((proc->safety == SAFETY_PROTECTED) ? L"✓ 安全保護中" :
                                 ((proc->safety == SAFETY_CAUTION) ? L"▲ 建議保留" : L"✓ 安全可關閉"));
-        DrawTextHelper(hdcMem, labelText, col3X + Scale(6), rowY + Scale(6), col3W - Scale(12), Scale(18), g_FontNormal, labelCol, DT_LEFT | DT_SINGLELINE);
+        DrawTextHelper(hdcMem, labelText, col3X, rowY + (rowH - Scale(18)) / 2, col3W, Scale(18), g_FontNormal, labelCol, DT_LEFT | DT_SINGLELINE);
 
         // 行程歷時顯示
-        int durationW = col4W - Scale(12);
-        if (durationW < Scale(40)) durationW = Scale(40);
-        DrawTextHelper(hdcMem, proc->runDuration, col4X + Scale(6), rowY + Scale(6), durationW, Scale(18), g_FontNormal, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextHelper(hdcMem, proc->runDuration, col4X, rowY + (rowH - Scale(18)) / 2, col4W, Scale(18), g_FontNormal, COLOR_TEXT_SEC, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         int btnW = Scale(60);
         int btnH = Scale(24);
@@ -759,8 +676,7 @@ void OnPaint(HWND hwnd, HDC hdc) {
         }
     }
 
-    SelectClipRgn(hdcMem, NULL);
-    DeleteObject(hRgn);
+    RestoreDC(hdcMem, savedDC);
 
     int scrollBarX = listX + listW - Scale(8);
     int scrollBarW = Scale(6);
@@ -777,54 +693,339 @@ void OnPaint(HWND hwnd, HDC hdc) {
         DrawRoundedRect(hdcMem, scrollBarX, thumbY, scrollBarW, thumbH, Scale(3), Scale(3), thumbCol, 0, 0);
     }
 
-    // 複製雙緩衝到螢幕
-    BitBlt(hdc, 0, 0, width, height, hdcMem, 0, 0, SRCCOPY);
-
-    // 釋放資源
-    SelectObject(hdcMem, hbmOld);
-    DeleteObject(hbmMem);
-    DeleteDC(hdcMem);
 }
 
-// 處理一鍵優化邏輯 (使用執行緒或短暫同步優化)
-DWORD WINAPI OptimizeThreadFunc(LPVOID lpParam) {
-    HWND hwnd = (HWND)lpParam;
-    
-    // 獲取優化前的實體記憶體可用量
-    MemoryStats beforeStats;
-    GetSystemMemoryStats(&beforeStats);
+// 釋放雙緩衝
+void FreeBackBuffer() {
+    if (!g_BackDC) return;
+    SelectObject(g_BackDC, g_BackOldBitmap);
+    DeleteObject(g_BackBitmap);
+    DeleteDC(g_BackDC);
+    g_BackDC = NULL;
+    g_BackBitmap = NULL;
+    g_BackSize.cx = g_BackSize.cy = 0;
+}
 
-    // 執行記憶體工作集與快取整理
-    OptimizeSystemMemory(hwnd);
+// 視窗客製化繪製：雙緩衝重複使用，且只重畫 dirty 範圍
+void OnPaint(HWND hwnd, HDC hdc, const RECT* dirty) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    if (client.right <= 0 || client.bottom <= 0 || IsRectEmpty(dirty)) return;
 
-    // 短暫等待讓系統回收生效
-    Sleep(500);
-
-    // 獲取優化後的實體記憶體
-    MemoryStats afterStats;
-    GetSystemMemoryStats(&afterStats);
-
-    LONGLONG freedBytes = (LONGLONG)afterStats.availPhys - (LONGLONG)beforeStats.availPhys;
-    if (freedBytes < 0) freedBytes = 0;
-    double freedMB = (double)freedBytes / (1024.0 * 1024.0);
-
-    // 更新狀態訊息
-    g_IsOptimizing = FALSE;
-    if (freedMB > 50.0) {
-        swprintf(g_StatusMessage, 256, L"加速成功！本次優化釋放了 %.1f MB 記憶體空間，碎片率已降低。", freedMB);
-        g_StatusColor = COLOR_SAFE;
-    } else {
-        wcscpy(g_StatusMessage, L"系統已處於最優狀態，或部分應用程式工作集已保留。");
-        g_StatusColor = COLOR_ACCENT;
+    // 視窗大小改變時才重新建立緩衝；此時系統一定會要求完整重繪
+    RECT area = *dirty;
+    if (!g_BackDC || g_BackSize.cx != client.right || g_BackSize.cy != client.bottom) {
+        FreeBackBuffer();
+        g_BackDC = CreateCompatibleDC(hdc);
+        g_BackBitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        if (!g_BackDC || !g_BackBitmap) {
+            if (g_BackDC) DeleteDC(g_BackDC);
+            if (g_BackBitmap) DeleteObject(g_BackBitmap);
+            g_BackDC = NULL;
+            g_BackBitmap = NULL;
+            return;
+        }
+        g_BackOldBitmap = (HBITMAP)SelectObject(g_BackDC, g_BackBitmap);
+        g_BackSize.cx = client.right;
+        g_BackSize.cy = client.bottom;
+        area = client; // 新緩衝沒有內容，全部重畫
     }
 
-    // 重設清除狀態的計時器
-    SetTimer(hwnd, TIMER_CLEAR_STATUS, 6000, NULL);
+    int savedDC = SaveDC(g_BackDC);
+    IntersectClipRect(g_BackDC, area.left, area.top, area.right, area.bottom);
 
-    // 重新載入行程與重繪
-    PostMessage(hwnd, WM_COMMAND, 9999, 0); // 自訂重新整理代號
+    HBRUSH hBgBrush = CreateSolidBrush(COLOR_BG);
+    FillRect(g_BackDC, &area, hBgBrush);
+    DeleteObject(hBgBrush);
 
+    // 各區塊只在與重繪範圍重疊時才繪製
+    RECT titleRect = {0, 0, client.right, g_CardY};
+    RECT cardsRect = {0, g_CardY, g_RightX, client.bottom};
+    RECT controlsRect = {g_RightX, 0, client.right, g_ListY};
+    RECT listRect = {g_RightX, g_ListY - Scale(26), client.right, client.bottom};
+    RECT statusRect = {0, g_StatusY, client.right, client.bottom};
+
+    if (RectVisible(g_BackDC, &titleRect)) {
+        DrawTextHelper(g_BackDC, L"管理員模式運行", Scale(20), Scale(15), Scale(600), Scale(30), g_FontTitle, COLOR_TEXT_PRI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (RectVisible(g_BackDC, &cardsRect)) DrawCards(g_BackDC);
+    if (RectVisible(g_BackDC, &controlsRect)) DrawControls(g_BackDC);
+    if (RectVisible(g_BackDC, &statusRect)) {
+        DrawTextHelper(g_BackDC, g_StatusMessage, g_Padding, g_StatusY, g_AvailableW, Scale(18), g_FontNormal, g_StatusColor, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    if (RectVisible(g_BackDC, &listRect)) DrawProcessList(g_BackDC);
+
+    RestoreDC(g_BackDC, savedDC);
+    BitBlt(hdc, area.left, area.top, area.right - area.left, area.bottom - area.top, g_BackDC, area.left, area.top, SRCCOPY);
+}
+
+// 只重繪指定矩形
+void InvalidateArea(HWND hwnd, int x, int y, int w, int h) {
+    RECT r = {x, y, x + w, y + h};
+    InvalidateRect(hwnd, &r, FALSE);
+}
+
+// 只重繪清單中的一列
+void InvalidateRow(HWND hwnd, int row) {
+    if (row < 0) return;
+    RECT list = {g_ListX, g_ListY, g_ListX + g_ListW, g_ListY + g_ListH};
+    RECT r = {g_ListX, g_ListY + row * g_RowH - g_ScrollOffset, g_ListX + g_ListW, 0};
+    r.bottom = r.top + g_RowH;
+    if (IntersectRect(&r, &r, &list)) InvalidateRect(hwnd, &r, FALSE);
+}
+
+// 更新狀態列訊息，clearAfterMs 為 0 代表不自動清除 (僅限 UI 執行緒呼叫)
+void SetStatus(HWND hwnd, COLORREF color, UINT clearAfterMs, const WCHAR* text) {
+    lstrcpynW(g_StatusMessage, text, 256);
+    g_StatusColor = color;
+    if (clearAfterMs > 0) SetTimer(hwnd, TIMER_CLEAR_STATUS, clearAfterMs, NULL);
+    else KillTimer(hwnd, TIMER_CLEAR_STATUS);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+// 背景清理執行緒：結果以訊息交給 UI 執行緒
+DWORD WINAPI OptimizeThreadFunc(LPVOID lpParam) {
+    int trimmed = TrimWorkingSets(g_Exp.targets, g_Exp.targetCount);
+    PostMessageW((HWND)lpParam, WM_APP_OPTIMIZE_DONE, (WPARAM)trimmed, 0);
     return 0;
+}
+
+// 記錄目前的記憶體狀態 (效能計數器沿用計時器每秒的取樣)
+void TakeMemorySample(MemorySample* sample) {
+    MemoryStats stats = {0};
+    GetSystemMemoryStats(&stats);
+    sample->availBytes = stats.availPhys;
+    sample->targetBytes = GetTargetsWorkingSet(g_Exp.targets, g_Exp.targetCount);
+    sample->counters = g_Counters;
+}
+
+void BeginMeasuring(int trimmedCount) {
+    g_Exp.trimmedCount = trimmedCount;
+    g_ExpDoneTick = GetTickCount64();
+    g_ExpTicks = 0;
+    g_ExpMeasuring = TRUE;
+}
+
+// 開始一次實驗；對照組以相同條件選出目標並測量，但不清理
+void StartExperiment(HWND hwnd, BOOL isControl) {
+    if (g_IsOptimizing) return;
+    RefreshData(hwnd); // 更新閒置時間與記憶體用量
+
+    // 按下按鈕時前景是本程式，因此使用先前記錄的前景程式
+    WCHAR foregroundName[MAX_PATH] = L"";
+    for (int i = 0; i < g_AllProcessCount; i++) {
+        if (g_AllProcesses[i].pid == g_LastForegroundPid) {
+            lstrcpynW(foregroundName, g_AllProcesses[i].name, MAX_PATH);
+            break;
+        }
+    }
+
+    ZeroMemory(&g_Exp, sizeof(g_Exp));
+    g_Exp.isControl = isControl;
+    g_Exp.targetCount = SelectTrimTargets(g_AllProcesses, g_AllProcessCount, foregroundName, g_Exp.targets, MAX_TRIM_TARGETS);
+    if (g_Exp.targetCount == 0) {
+        WCHAR msg[256];
+        BOOL observing = (GetTickCount64() - g_AppStartTick < (TRIM_MIN_IDLE_SECONDS + 10) * 1000ULL);
+        swprintf(msg, 256, observing ? L"還在觀察哪些行程閒置，請在程式啟動約 %d 秒後再試。"
+                                     : L"沒有需要清理的行程：找不到閒置 %d 秒以上的大型應用程式。",
+                 observing ? TRIM_MIN_IDLE_SECONDS + 10 : TRIM_MIN_IDLE_SECONDS);
+        SetStatus(hwnd, COLOR_ACCENT, 6000, msg);
+        return;
+    }
+
+    GetLocalTime(&g_Exp.startTime);
+    TakeMemorySample(&g_Exp.before);
+    int samples = min(g_ReadSampleCount, min(MEASURE_SECONDS, 60));
+    double sum = 0.0;
+    for (int i = 60 - samples; i < 60; i++) sum += g_PageReadHistory[i];
+    g_Exp.readSamplesBefore = samples;
+    g_Exp.readsBefore = samples > 0 ? sum / samples : 0.0;
+    g_ExpReadSum = 0.0;
+    g_ExpMeasuring = FALSE;
+    g_IsOptimizing = TRUE;
+
+    if (isControl) {
+        BeginMeasuring(0);
+        SetStatus(hwnd, COLOR_ACCENT_HOV, 0, L"對照組測量中：不清理任何行程，只記錄數據...");
+        return;
+    }
+    SetStatus(hwnd, COLOR_ACCENT_HOV, 0, L"正在清理閒置的大型行程...");
+    HANDLE hThread = CreateThread(NULL, 0, OptimizeThreadFunc, hwnd, 0, NULL);
+    if (hThread) {
+        CloseHandle(hThread);
+    } else {
+        g_IsOptimizing = FALSE;
+        SetStatus(hwnd, COLOR_CRITICAL, 5000, L"無法啟動背景工作，清理未執行。");
+    }
+}
+
+// 每秒取樣後呼叫：記錄「後」與「最終」數據，完成時寫入 CSV
+void UpdateExperiment(HWND hwnd) {
+    if (!g_IsOptimizing) return;
+    if (g_Counters.pageReadsValid) {
+        g_ExpReadSum += g_Counters.pageReadsPerSec;
+        g_Exp.readSamplesLater++;
+    }
+    if (!g_ExpMeasuring) return;
+
+    WCHAR msg[256];
+    const double MB = 1024.0 * 1024.0;
+    g_ExpTicks++;
+    if (g_ExpTicks == 1) {
+        TakeMemorySample(&g_Exp.after);
+        if (!g_Exp.isControl) {
+            swprintf(msg, 256, L"已清理 %d 個閒置行程，工作集減少 %.0f MB。正在觀察 %d 秒內的變化...", g_Exp.trimmedCount,
+                     ((double)g_Exp.before.targetBytes - (double)g_Exp.after.targetBytes) / MB, MEASURE_SECONDS);
+            SetStatus(hwnd, COLOR_ACCENT_HOV, 0, msg);
+        }
+    }
+    InvalidateArea(hwnd, g_OptX, g_OptY, g_OptW, g_OptH); // 更新倒數
+    if (GetTickCount64() - g_ExpDoneTick < MEASURE_SECONDS * 1000ULL) return;
+
+    TakeMemorySample(&g_Exp.later);
+    if (g_Exp.readSamplesLater > 0) g_Exp.readsLater = g_ExpReadSum / g_Exp.readSamplesLater;
+    g_ExpMeasuring = FALSE;
+    g_IsOptimizing = FALSE;
+
+    if (AppendExperimentLog(&g_Exp)) {
+        swprintf(msg, 256, L"%ls完成：可用記憶體 %+.0f MB，目標工作集 %+.0f MB，硬分頁讀取 %.1f → %.1f 次/秒。已存入 experiment_log.csv",
+                 g_Exp.isControl ? L"對照組" : L"清理",
+                 ((double)g_Exp.later.availBytes - (double)g_Exp.before.availBytes) / MB,
+                 ((double)g_Exp.later.targetBytes - (double)g_Exp.before.targetBytes) / MB,
+                 g_Exp.readsBefore, g_Exp.readsLater);
+        SetStatus(hwnd, COLOR_SAFE, 15000, msg);
+    } else {
+        SetStatus(hwnd, COLOR_CRITICAL, 10000, L"測量完成，但無法寫入 experiment_log.csv。若檔案正在 Excel 中開啟，請先關閉再重做。");
+    }
+    RefreshData(hwnd);
+}
+
+// 在一鍵加速按鈕上按右鍵：對照組
+void ShowExperimentMenu(HWND hwnd, int x, int y) {
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+    AppendMenuW(hMenu, MF_STRING | (g_IsOptimizing ? MF_GRAYED : 0), 1, L"執行對照組測量（不清理）");
+    POINT pt = {x, y};
+    ClientToScreen(hwnd, &pt);
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(hMenu);
+    if (cmd == 1) StartExperiment(hwnd, TRUE);
+}
+
+// 結束行程的背景工作
+typedef struct {
+    HWND hwnd;
+    ProcessInfo proc; // 複製一份，清單刷新後仍指向使用者選取的行程
+    BOOL force;
+    int result;
+} CloseRequest;
+
+DWORD WINAPI CloseThreadFunc(LPVOID lpParam) {
+    CloseRequest* req = (CloseRequest*)lpParam;
+    req->result = CloseTargetProcess(req->proc.pid, req->proc.createTime, req->force);
+    if (!PostMessageW(req->hwnd, WM_APP_CLOSE_DONE, 0, (LPARAM)req)) free(req);
+    return 0;
+}
+
+void StartCloseProcess(HWND hwnd, const ProcessInfo* proc, BOOL force) {
+    CloseRequest* req = (CloseRequest*)malloc(sizeof(CloseRequest));
+    HANDLE hThread = NULL;
+    if (req) {
+        req->hwnd = hwnd;
+        req->proc = *proc;
+        req->force = force;
+        req->result = CLOSE_FAILED;
+        hThread = CreateThread(NULL, 0, CloseThreadFunc, req, 0, NULL);
+    }
+    if (!hThread) {
+        free(req);
+        g_IsClosing = FALSE;
+        SetStatus(hwnd, COLOR_CRITICAL, 5000, L"無法啟動背景工作，行程未結束。");
+        return;
+    }
+    CloseHandle(hThread);
+    g_IsClosing = TRUE;
+
+    WCHAR msg[256];
+    swprintf(msg, 256, L"正在結束行程 [%.120s] (PID: %u)...", proc->name, proc->pid);
+    SetStatus(hwnd, COLOR_ACCENT_HOV, 0, msg);
+}
+
+// 使用者點擊「結束」：proc 必須是呼叫端的複本，因為確認視窗開啟時清單仍會刷新
+void ConfirmAndCloseProcess(HWND hwnd, const ProcessInfo* proc) {
+    if (g_IsClosing) return;
+    g_IsClosing = TRUE; // 確認期間也不接受其他結束要求
+
+    WCHAR msg[512];
+    BOOL isCaution = (proc->safety == SAFETY_CAUTION);
+    if (isCaution) {
+        swprintf(msg, 512, L"您即將強行結束行程 [%.120s] (PID: %u)。\n\n這是一個系統服務或 Windows 元件，強行結束可能導致 Windows 桌面重啟、部分系統服務失效。確定要繼續嗎？", proc->name, proc->pid);
+    } else {
+        swprintf(msg, 512, L"確定要結束 [%.120s] (PID: %u) 嗎？\n\n有視窗的程式會先收到關閉要求，讓您有機會存檔；沒有視窗的背景行程會直接結束，未儲存的資料將會遺失。", proc->name, proc->pid);
+    }
+    if (MessageBoxW(hwnd, msg, isCaution ? L"系統安全警告" : L"結束行程", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        g_IsClosing = FALSE;
+        return;
+    }
+    // Windows 元件 (如 explorer.exe) 收到 WM_CLOSE 的行為不同於一般程式，維持直接結束
+    StartCloseProcess(hwnd, proc, isCaution);
+}
+
+// 背景結束工作完成
+void OnCloseDone(HWND hwnd, const CloseRequest* req) {
+    const ProcessInfo* proc = &req->proc;
+    WCHAR msg[512];
+
+    if (req->result == CLOSE_TIMEOUT) {
+        swprintf(msg, 512, L"[%.120s] (PID: %u) 仍在執行，可能正在等待您存檔，或已縮小到系統匣。\n\n要強制結束嗎？未儲存的資料將會遺失。", proc->name, proc->pid);
+        if (MessageBoxW(hwnd, msg, L"行程仍在執行", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+            StartCloseProcess(hwnd, proc, TRUE);
+            return;
+        }
+        swprintf(msg, 512, L"已取消強制結束 [%.120s] (PID: %u)。", proc->name, proc->pid);
+        SetStatus(hwnd, COLOR_TEXT_SEC, 5000, msg);
+    } else if (req->result == CLOSE_OK) {
+        swprintf(msg, 512, L"成功結束行程 [%.120s] (PID: %u)。", proc->name, proc->pid);
+        SetStatus(hwnd, COLOR_SAFE, 5000, msg);
+    } else if (req->result == CLOSE_STALE) {
+        swprintf(msg, 512, L"行程 [%.120s] (PID: %u) 已自行結束。", proc->name, proc->pid);
+        SetStatus(hwnd, COLOR_TEXT_SEC, 5000, msg);
+    } else {
+        swprintf(msg, 512, L"無法結束行程 [%.120s] (PID: %u)，可能是權限不足或受系統保護。", proc->name, proc->pid);
+        SetStatus(hwnd, COLOR_CRITICAL, 5000, msg);
+    }
+    g_IsClosing = FALSE;
+    RefreshData(hwnd);
+}
+
+// 在行程列上按右鍵：加入或移除白名單
+void ShowWhitelistMenu(HWND hwnd, int x, int y) {
+    if (g_RowH <= 0 || x < g_ListX || x > g_ListX + g_ListW || y < g_ListY || y >= g_ListY + g_ListH) return;
+    int row = (y - g_ListY + g_ScrollOffset) / g_RowH;
+    if (row < 0 || row >= g_FilteredProcessCount) return;
+
+    ProcessInfo proc = g_FilteredProcesses[row]; // 選單開啟時清單仍會刷新，先複製
+    BOOL listed = IsWhitelisted(proc.name);
+    BOOL locked = (proc.safety == SAFETY_CRITICAL);
+
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+    AppendMenuW(hMenu, MF_STRING | (locked ? MF_GRAYED : 0), 1,
+                locked ? L"系統核心行程，無需加入白名單" : (listed ? L"從白名單移除" : L"加入白名單保護"));
+    POINT pt = {x, y};
+    ClientToScreen(hwnd, &pt);
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(hMenu);
+    if (cmd != 1) return;
+
+    WCHAR msg[256];
+    if (AddRemoveWhitelist(proc.name, !listed)) {
+        swprintf(msg, 256, listed ? L"已將 [%.120s] 從白名單移除。" : L"已將 [%.120s] 加入白名單，所有同名行程都受到保護。", proc.name);
+        SetStatus(hwnd, COLOR_SAFE, 5000, msg);
+    } else {
+        SetStatus(hwnd, COLOR_CRITICAL, 5000, L"白名單更新失敗：已達 64 筆上限，或無法寫入 whitelist.txt。");
+    }
+    RefreshData(hwnd);
 }
 
 // 主視窗程序
@@ -832,6 +1033,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     switch (message) {
         case WM_CREATE: {
             g_Dpi = GetDpiForWindow(hwnd);
+            g_AppStartTick = GetTickCount64();
             UpdateFonts(hwnd);
 
             // 建立標準搜尋輸入方塊 (Edit Control)
@@ -864,8 +1066,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             for (int i = 0; i < 60; i++) {
                 g_MemHistory[i] = (float)g_Stats.memoryLoad;
                 g_PageHistory[i] = (float)pageFileLoad;
-                g_FragHistory[i] = (float)g_Stats.fragmentationScore;
             }
+
+            // 第一次取樣建立速率基準，之後每秒由計時器取樣
+            SampleMemoryCounters(&g_Counters);
 
             RefreshData(hwnd);
 
@@ -880,7 +1084,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_DPICHANGED: {
             g_Dpi = LOWORD(wParam);
             UpdateFonts(hwnd);
-            // 重新計算佈局並調整控制項
+            // 套用系統建議的視窗大小，再重新計算佈局
+            RECT* suggested = (RECT*)lParam;
+            SetWindowPos(hwnd, NULL, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
             UpdateLayout(hwnd);
             RefreshData(hwnd);
             return 0;
@@ -906,12 +1114,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 return 0;
             }
 
-            // 自訂代號：背景優化完成後重新整理
-            if (LOWORD(wParam) == 9999) {
-                RefreshData(hwnd);
-                return 0;
-            }
             break;
+        }
+
+        case WM_APP_OPTIMIZE_DONE: {
+            BeginMeasuring((int)wParam); // 後續由每秒計時器記錄數據
+            return 0;
+        }
+
+        case WM_APP_CLOSE_DONE: {
+            CloseRequest* req = (CloseRequest*)lParam;
+            OnCloseDone(hwnd, req);
+            free(req);
+            return 0;
+        }
+
+        case WM_GETMINMAXINFO: {
+            // 限制最小尺寸避免內容重疊，但不超過螢幕工作區
+            RECT work;
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+            MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+            mmi->ptMinTrackSize.x = min(Scale(MIN_WIDTH), (int)(work.right - work.left));
+            mmi->ptMinTrackSize.y = min(Scale(MIN_HEIGHT), (int)(work.bottom - work.top));
+            return 0;
         }
 
         case WM_TIMER: {
@@ -922,30 +1147,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 for (int i = 0; i < 59; i++) {
                     g_MemHistory[i] = g_MemHistory[i + 1];
                     g_PageHistory[i] = g_PageHistory[i + 1];
-                    g_FragHistory[i] = g_FragHistory[i + 1];
+                    g_PageReadHistory[i] = g_PageReadHistory[i + 1];
                 }
                 g_MemHistory[59] = (float)g_Stats.memoryLoad;
                 g_PageHistory[59] = (float)((g_Stats.totalPageFile > 0)
                     ? ((double)(g_Stats.totalPageFile - g_Stats.availPageFile) / (double)g_Stats.totalPageFile) * 100.0
                     : 0.0);
-                g_FragHistory[59] = (float)g_Stats.fragmentationScore;
+                SampleMemoryCounters(&g_Counters);
+                g_PageReadHistory[59] = g_Counters.pageReadsValid ? (float)g_Counters.pageReadsPerSec : 0.0f;
+                if (!g_Counters.pageReadsValid) g_ReadSampleCount = 0;
+                else if (g_ReadSampleCount < 60) g_ReadSampleCount++;
+
+                // 記住使用者正在使用的程式，清理時排除
+                DWORD foregroundPid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
+                if (foregroundPid != 0 && foregroundPid != GetCurrentProcessId()) g_LastForegroundPid = foregroundPid;
+
+                UpdateExperiment(hwnd);
                 
-                // 只重繪卡片區域與折線圖卡片區，省去重繪整個視窗
-                RECT client;
-                GetClientRect(hwnd, &client);
-                RECT redrawRect = {0, g_CardY, client.right, g_ChartY + g_ChartH};
+                // 只重繪左側卡片區
+                RECT redrawRect = {0, g_CardY, g_RightX, g_StatusY};
                 InvalidateRect(hwnd, &redrawRect, FALSE);
             }
             else if (wParam == TIMER_PROC_UPDATE) {
                 // 若滑鼠不在行程清單上，才自動載入最新行程
-                if (g_HoveredRow == -1 && !g_IsDraggingScroll) {
+                if (g_HoveredRow == -1 && !g_IsDraggingScroll && !IsIconic(hwnd)) {
                     RefreshData(hwnd);
                 }
             }
             else if (wParam == TIMER_CLEAR_STATUS) {
                 // 清除狀態訊息，還原成預設提示
                 KillTimer(hwnd, TIMER_CLEAR_STATUS);
-                wcscpy(g_StatusMessage, L"系統狀態：就緒。建議在記憶體吃緊時進行一鍵加速。");
+                wcscpy(g_StatusMessage, L"系統狀態：就緒。可在記憶體吃緊時清理閒置行程。");
                 g_StatusColor = COLOR_TEXT_SEC;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -953,6 +1186,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_SIZE: {
+            static BOOL wasMinimized = FALSE;
+            if (wParam == SIZE_MINIMIZED) {
+                wasMinimized = TRUE;
+                return 0;
+            }
+            if (wasMinimized) {
+                // 最小化期間暫停掃描行程，還原時立即補上最新資料
+                wasMinimized = FALSE;
+                RefreshData(hwnd);
+            }
             // 重新計算佈局並重繪
             UpdateLayout(hwnd);
             ApplyFilterAndSearch();
@@ -968,14 +1211,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             BOOL inOpt = (x >= g_OptX && x <= g_OptX + g_OptW && y >= g_OptY && y <= g_OptY + g_OptH);
             if (inOpt != g_OptimizeBtnHover) {
                 g_OptimizeBtnHover = inOpt;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateArea(hwnd, g_OptX, g_OptY, g_OptW, g_OptH);
             }
 
             // 2. 偵測重新整理按鈕 (平移 70px)
             BOOL inRef = (x >= g_RefX && x <= g_RefX + g_RefW && y >= g_RefY && y <= g_RefY + g_RefH);
             if (inRef != g_RefreshBtnHover) {
                 g_RefreshBtnHover = inRef;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateArea(hwnd, g_RefX, g_RefY, g_RefW, g_RefH);
             }
 
             // 3. 偵測篩選分頁 Tabs (平移 70px)
@@ -995,7 +1238,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             if (currentHoverTab != g_HoveredTab) {
                 g_HoveredTab = currentHoverTab;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateArea(hwnd, g_ListX, g_TabY, g_SearchX - g_ListX, g_TabH);
             }
 
             // 4. 偵測行程清單區域內的滑鼠懸停
@@ -1036,10 +1279,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             }
 
-            // 若懸停狀態改變，重繪清單區域
+            // 若懸停狀態改變，只重繪受影響的列
             if (g_HoveredRow != prevHoveredRow || g_HoveredBtn != prevHoveredBtn || g_HoveredBtnRow != prevHoveredBtnRow) {
-                RECT listRect = {listX, listY, listX + listW, listY + listH};
-                InvalidateRect(hwnd, &listRect, FALSE);
+                InvalidateRow(hwnd, prevHoveredRow);
+                if (g_HoveredRow != prevHoveredRow) InvalidateRow(hwnd, g_HoveredRow);
             }
 
             // 5. 處理捲軸拖曳
@@ -1146,13 +1389,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (g_OptimizeBtnActive) {
                 g_OptimizeBtnActive = FALSE;
                 if (g_OptimizeBtnHover) {
-                    g_IsOptimizing = TRUE;
-                    wcscpy(g_StatusMessage, L"正在進行背景清理，優化記憶體工作集與快取分頁...");
-                    g_StatusColor = COLOR_ACCENT_HOV;
+                    StartExperiment(hwnd, FALSE);
                     InvalidateRect(hwnd, NULL, FALSE);
-
-                    // 開啟優化執行緒
-                    CreateThread(NULL, 0, OptimizeThreadFunc, hwnd, 0, NULL);
                 } else {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
@@ -1168,35 +1406,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
 
             // 3. 點擊結束行程按鈕
-            if (g_HoveredBtn && g_HoveredBtnRow != -1) {
-                ProcessInfo* proc = &g_FilteredProcesses[g_HoveredBtnRow];
-                
-                // 安全防護機制：若為黃色「建議保留」行程，彈出警告
-                if (proc->safety == SAFETY_CAUTION) {
-                    WCHAR msg[512];
-                    swprintf(msg, 512, L"您即將強行結束行程 [%s] (PID: %u)。\n\n這是一個系統服務或 Windows 元件，強行結束可能導致 Windows 桌面重啟、部分系統服務失效。確定要繼續嗎？", proc->name, proc->pid);
-                    if (MessageBoxW(hwnd, msg, L"系統安全警告", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDNO) {
-                        return 0;
-                    }
+            if (g_HoveredBtn && g_HoveredBtnRow >= 0 && g_HoveredBtnRow < g_FilteredProcessCount) {
+                // 複製一份：確認視窗開啟時計時器仍會刷新清單，不能保留指標
+                ProcessInfo proc = g_FilteredProcesses[g_HoveredBtnRow];
+                // 清單可能在滑鼠靜止時已刷新，重新確認此列仍可結束
+                if (proc.safety != SAFETY_CRITICAL && proc.safety != SAFETY_PROTECTED) {
+                    ConfirmAndCloseProcess(hwnd, &proc);
                 }
-
-                // 執行終止行程
-                if (TerminateTargetProcess(proc->pid)) {
-                    swprintf(g_StatusMessage, 256, L"成功結束行程 [%s] (PID: %u)，回收其佔用記憶體。", proc->name, proc->pid);
-                    g_StatusColor = COLOR_SAFE;
-                    
-                    // 重新加載行程資料
-                    RefreshData(hwnd);
-                } else {
-                    swprintf(g_StatusMessage, 256, L"無法結束行程 [%s] (PID: %u)，可能由於權限不足或行程已自行退出。", proc->name, proc->pid);
-                    g_StatusColor = COLOR_CRITICAL;
-                    InvalidateRect(hwnd, NULL, FALSE);
-                }
-
-                SetTimer(hwnd, TIMER_CLEAR_STATUS, 5000, NULL);
                 return 0;
             }
             break;
+        }
+
+        case WM_RBUTTONUP: {
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
+            if (x >= g_OptX && x <= g_OptX + g_OptW && y >= g_OptY && y <= g_OptY + g_OptH) ShowExperimentMenu(hwnd, x, y);
+            else ShowWhitelistMenu(hwnd, x, y);
+            return 0;
         }
 
         case WM_MOUSEWHEEL: {
@@ -1225,12 +1452,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            OnPaint(hwnd, hdc);
+            OnPaint(hwnd, hdc, &ps.rcPaint);
             EndPaint(hwnd, &ps);
             return 0;
         }
 
         case WM_DESTROY: {
+            FreeBackBuffer();
+
             // 清理 GDI 字型資源
             if (g_FontTitle) DeleteObject(g_FontTitle);
             if (g_FontHeader) DeleteObject(g_FontHeader);
@@ -1240,6 +1469,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             KillTimer(hwnd, TIMER_STATS_UPDATE);
             KillTimer(hwnd, TIMER_PROC_UPDATE);
             KillTimer(hwnd, TIMER_CLEAR_STATUS);
+
+            CloseMemoryCounters();
 
             PostQuitMessage(0);
             return 0;
@@ -1272,6 +1503,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 1;
     }
 
+    // 視窗建立前先取得系統 DPI，初始大小才會正確縮放
+    g_Dpi = GetDpiForSystem();
+
     // 為了計算真實的 client size，需使用 AdjustWindowRectEx（已加入 Scale 縮放支援）
     RECT wr = {0, 0, Scale(WIN_WIDTH), Scale(WIN_HEIGHT)};
     DWORD windowStyle = WS_OVERLAPPEDWINDOW; // 固定大小且沒有最大化按鈕
@@ -1292,7 +1526,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     // 建立主視窗
     HWND hwnd = CreateWindowExW(
-        0, L"AntigravityMemoryOptimizerClass", L"記憶體防護與碎片優化",
+        0, L"AntigravityMemoryOptimizerClass", L"記憶體防護與優化",
         windowStyle, posX, posY, // 👈 將原來的 CW_USEDEFAULT 替換為置中座標
         winWidth, winHeight,
         NULL, NULL, hInstance, NULL

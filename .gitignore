@@ -1,0 +1,12 @@
+# 編譯產物
+*.o
+*.exe
+
+# 程式執行時產生的資料
+experiment_log.csv
+whitelist.txt
+
+# 本機備份與編輯器設定
+backup_*/
+.vscode/
+.github/modernize/

@@ -1,7 +1,7 @@
 CC = gcc
 WINDRES = windres
 CFLAGS = -mwindows -Wall -O2
-LIBS = -lpsapi -lshlwapi -ldwmapi -lcomctl32
+LIBS = -lpsapi -lpdh -lshlwapi -ldwmapi -lcomctl32
 OBJ = main.o optimizer.o resource.o
 TARGET = MemoryOptimizer.exe
 
