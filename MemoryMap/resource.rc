@@ -5,8 +5,8 @@
 
 // 加入以下 VERSIONINFO 區塊
 1 VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     1,1,0,0
+PRODUCTVERSION  1,1,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "您的公司或組織名稱"
             VALUE "FileDescription",  "Memory Optimizer"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "MemoryOptimizer.exe"
             VALUE "LegalCopyright",   "©2026 DU,MENG-HUAN. All rights reserved."
             VALUE "OriginalFilename", "MemoryOptimizer.exe"
             VALUE "ProductName",      "Memory Optimizer"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"
