@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 echo ===================================================
 echo   Compiling Memory Optimizer...
 echo ===================================================
@@ -11,7 +12,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 echo Compiling C files...
-gcc main.c optimizer.c resource.o -o MemoryOptimizer.exe -mwindows -lpsapi -lpdh -lshlwapi -ldwmapi -lcomctl32 -Wall -O2
+gcc main.c optimizer.c fragmap.c resource.o -o MemoryOptimizer.exe -mwindows -lpsapi -lpdh -lshlwapi -ldwmapi -lcomctl32 -Wall -O2
 if %ERRORLEVEL% neq 0 (
     echo C compilation failed!
     exit /b %ERRORLEVEL%

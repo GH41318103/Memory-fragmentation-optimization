@@ -204,11 +204,9 @@ static void EvaluateProcessSafety(ProcessInfo* proc, DWORD sessionId, BOOL isKer
     }
 }
 
-// 跨掃描保留的行程資訊：不變的路徑與 Session，以及用來判斷閒置的 CPU 時間。
+// 跨掃描保留的行程資訊：路徑與 Session 在行程生命週期內不變，不必每次重新查詢。
 // 以 PID 與建立時間共同識別；沒有鎖定保護，GetProcessList 僅供 UI 執行緒呼叫。
-#define MAX_TRACKED 1024
-#define ACTIVITY_INTERVAL_MS 5000 // CPU 時間的解析度約 15.6 ms，間隔太短無法判斷
-#define ACTIVE_CPU_PERCENT 1      // 平均用量達單一核心的 1% 即視為活動中
+#define MAX_TRACKED MAX_PROCESSES
 
 typedef struct {
     DWORD pid;
@@ -216,9 +214,6 @@ typedef struct {
     BOOL staticValid;
     DWORD sessionId;
     WCHAR path[MAX_PATH];
-    ULONGLONG cpuTime;        // 上次評估時的累計 CPU 時間 (100ns)
-    ULONGLONG checkTick;      // 上次評估的時間 (ms)
-    ULONGLONG lastActiveTick; // 最後一次確認為活動中的時間 (ms)
 } TrackedProcess;
 
 static TrackedProcess g_TrackTables[2][MAX_TRACKED];
@@ -239,30 +234,19 @@ static const TrackedProcess* FindTracked(DWORD pid, ULONGLONG createTime, int* h
     return NULL;
 }
 
-static void TrackProcess(HANDLE hProcess, ProcessInfo* proc, ULONGLONG cpuTime, DWORD* sessionId, int* hint) {
+static void TrackProcess(HANDLE hProcess, ProcessInfo* proc, DWORD* sessionId, int* hint) {
     TrackedProcess scratch;
     int next = 1 - g_TrackCurrent;
     BOOL canStore = (proc->createTime != 0 && g_TrackCount[next] < MAX_TRACKED);
     TrackedProcess* entry = canStore ? &g_TrackTables[next][g_TrackCount[next]++] : &scratch;
     const TrackedProcess* old = proc->createTime ? FindTracked(proc->pid, proc->createTime, hint) : NULL;
-    ULONGLONG now = GetTickCount64();
 
     if (old) {
         *entry = *old;
-        ULONGLONG elapsedMs = now - entry->checkTick;
-        if (elapsedMs >= ACTIVITY_INTERVAL_MS) {
-            ULONGLONG usedMs = (cpuTime - entry->cpuTime) / 10000;
-            if (usedMs * 100 >= elapsedMs * ACTIVE_CPU_PERCENT) entry->lastActiveTick = now;
-            entry->cpuTime = cpuTime;
-            entry->checkTick = now;
-        }
     } else {
-        // 第一次看到的行程視為剛活動過，必須實際觀察足夠時間才算閒置
         ZeroMemory(entry, sizeof(*entry));
         entry->pid = proc->pid;
         entry->createTime = proc->createTime;
-        entry->cpuTime = cpuTime;
-        entry->checkTick = entry->lastActiveTick = now;
     }
 
     if (!entry->staticValid) { // 查詢失敗時下次掃描會重試
@@ -275,7 +259,6 @@ static void TrackProcess(HANDLE hProcess, ProcessInfo* proc, ULONGLONG cpuTime, 
 
     wcscpy(proc->path, entry->path);
     *sessionId = entry->sessionId;
-    proc->idleSeconds = (DWORD)((entry->checkTick - entry->lastActiveTick) / 1000);
 }
 
 // 取得執行中行程清單
@@ -284,6 +267,7 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
 
     HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnapshot == INVALID_HANDLE_VALUE) return 0;
+    BOOL privileged = BeginThreadPrivileges(); // 讓系統服務也能讀取；失敗時仍列出其餘資訊
 
     PROCESSENTRY32W pe;
     pe.dwSize = sizeof(pe);
@@ -301,7 +285,6 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
                 lstrcpynW(proc->name, pe.szExeFile, MAX_PATH);
                 proc->path[0] = L'\0';
                 proc->createTime = 0;
-                proc->idleSeconds = 0;
                 proc->memoryUsage = (pe.th32ProcessID == 4) ? (1024 * 1024 * 16) : 0; // 粗略數值
                 EvaluateProcessSafety(proc, 0, TRUE);
                 count++;
@@ -318,7 +301,6 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
             proc->path[0] = L'\0';
             proc->memoryUsage = 0;
             proc->createTime = 0;
-            proc->idleSeconds = 0;
             proc->runDuration[0] = L'\0';
 
             DWORD sessionId = 1; // 預設使用者 Session
@@ -331,7 +313,6 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
                     proc->memoryUsage = pmc.WorkingSetSize;
                 }
 
-                ULONGLONG cpuTime = 0;
                 // 取得啟動時間並計算上線時長
                 FILETIME ftCreation, ftExit, ftKernel, ftUser;
                 if (GetProcessTimes(hProcess, &ftCreation, &ftExit, &ftKernel, &ftUser)) {
@@ -341,12 +322,6 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
                     startTime.LowPart = ftCreation.dwLowDateTime;
                     startTime.HighPart = ftCreation.dwHighDateTime;
                     proc->createTime = startTime.QuadPart;
-                    ULARGE_INTEGER kernelTime, userTime;
-                    kernelTime.LowPart = ftKernel.dwLowDateTime;
-                    kernelTime.HighPart = ftKernel.dwHighDateTime;
-                    userTime.LowPart = ftUser.dwLowDateTime;
-                    userTime.HighPart = ftUser.dwHighDateTime;
-                    cpuTime = kernelTime.QuadPart + userTime.QuadPart;
                     ULARGE_INTEGER nowTime;
                     nowTime.LowPart = ftNow.dwLowDateTime;
                     nowTime.HighPart = ftNow.dwHighDateTime;
@@ -367,8 +342,8 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
                     wcscpy(proc->runDuration, L"未知");
                 }
 
-                // 取得路徑、Session ID 與閒置時間 (需先有建立時間才能比對上次掃描)
-                TrackProcess(hProcess, proc, cpuTime, &sessionId, &trackHint);
+                // 取得路徑與 Session ID (需先有建立時間才能比對上次掃描)
+                TrackProcess(hProcess, proc, &sessionId, &trackHint);
 
                 // 行程快照會把過長的檔名截斷 (約 130 字元)，改從完整路徑取得
                 if (wcslen(proc->name) >= 128) {
@@ -403,6 +378,7 @@ int GetProcessList(ProcessInfo* list, int maxCount) {
 
     g_TrackCurrent = 1 - g_TrackCurrent;
     CloseHandle(hSnapshot);
+    if (privileged) RevertToSelf();
     return count;
 }
 
@@ -419,14 +395,13 @@ void SortProcessesByMemory(ProcessInfo* list, int count) {
     if (list && count > 1) qsort(list, count, sizeof(ProcessInfo), CompareByMemoryDesc);
 }
 
-int SelectTrimTargets(const ProcessInfo* list, int count, const WCHAR* foregroundName, TrimTarget* targets, int maxTargets) {
+int SelectTrimTargets(const ProcessInfo* list, int count, TrimTarget* targets, int maxTargets) {
     int n = 0;
     for (int i = 0; i < count && n < maxTargets; i++) {
         const ProcessInfo* p = &list[i];
-        // 只處理一般應用程式：核心、Windows 元件與白名單都不碰
-        if (p->safety != SAFETY_SAFE || p->pid == GetCurrentProcessId() || p->createTime == 0) continue;
-        if (p->memoryUsage < TRIM_MIN_BYTES || p->idleSeconds < TRIM_MIN_IDLE_SECONDS) continue;
-        if (foregroundName && foregroundName[0] && _wcsicmp(p->name, foregroundName) == 0) continue;
+        // 白名單代表使用者不希望變動；沒有建立時間的行程 (如 System) 無法開啟
+        if (p->safety == SAFETY_PROTECTED || IsWhitelisted(p->name)) continue;
+        if (p->pid == GetCurrentProcessId() || p->createTime == 0) continue;
 
         targets[n].pid = p->pid;
         targets[n].createTime = p->createTime;
@@ -453,17 +428,20 @@ static HANDLE OpenTarget(const TrimTarget* target, DWORD access) {
 
 int TrimWorkingSets(const TrimTarget* targets, int count) {
     int trimmed = 0;
+    BOOL privileged = BeginThreadPrivileges(); // 讓系統服務也能開啟；失敗時仍處理其餘行程
     for (int i = 0; i < count; i++) {
         HANDLE hProcess = OpenTarget(&targets[i], PROCESS_SET_QUOTA);
         if (!hProcess) continue;
         if (EmptyWorkingSet(hProcess)) trimmed++;
         CloseHandle(hProcess);
     }
+    if (privileged) RevertToSelf();
     return trimmed;
 }
 
 ULONGLONG GetTargetsWorkingSet(const TrimTarget* targets, int count) {
     ULONGLONG total = 0;
+    BOOL privileged = BeginThreadPrivileges();
     for (int i = 0; i < count; i++) {
         HANDLE hProcess = OpenTarget(&targets[i], 0);
         if (!hProcess) continue;
@@ -471,6 +449,7 @@ ULONGLONG GetTargetsWorkingSet(const TrimTarget* targets, int count) {
         if (GetProcessMemoryInfo(hProcess, &pmc, sizeof(pmc))) total += pmc.WorkingSetSize;
         CloseHandle(hProcess);
     }
+    if (privileged) RevertToSelf();
     return total;
 }
 
@@ -489,6 +468,25 @@ static void AppendMB(WCHAR* line, size_t size, const ULONGLONG values[3], const 
     }
 }
 
+// 現有紀錄的欄位與目前版本不同時，改名保留，避免新舊欄位混在同一個檔案
+static BOOL ArchiveOldLog(const WCHAR* path, const char* header, int headerBytes, const SYSTEMTIME* st) {
+    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    char* existing = malloc(headerBytes);
+    DWORD read = 0;
+    BOOL ok = existing && ReadFile(hFile, existing, headerBytes, &read, NULL);
+    CloseHandle(hFile);
+    BOOL same = ok && (read == 0 || (read == (DWORD)headerBytes && memcmp(existing, header, headerBytes) == 0));
+    free(existing);
+    if (!ok) return FALSE;
+    if (same) return TRUE;
+
+    WCHAR archived[MAX_PATH + 32];
+    swprintf(archived, MAX_PATH + 32, L"%.*ls_%04d%02d%02d_%02d%02d%02d.csv", (int)wcslen(path) - 4, path,
+             st->wYear, st->wMonth, st->wDay, st->wHour, st->wMinute, st->wSecond);
+    return MoveFileW(path, archived);
+}
+
 BOOL AppendExperimentLog(const ExperimentRecord* rec) {
     WCHAR path[MAX_PATH];
     DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -497,11 +495,12 @@ BOOL AppendExperimentLog(const ExperimentRecord* rec) {
     if (!slash || (slash - path) + 20 >= MAX_PATH) return FALSE;
     wcscpy(slash + 1, L"experiment_log.csv");
 
-    static WCHAR line[20480]; // 可容納 MAX_TRIM_TARGETS 個最長檔名
+    static WCHAR line[20480];
+    static const WCHAR* modeNames[] = { L"清理全部", L"清理全部-對照組", L"釋放待命", L"釋放待命-對照組" };
     const SYSTEMTIME* st = &rec->startTime;
     swprintf(line, 20480, L"%04d-%02d-%02d %02d:%02d:%02d,%ls,%d,%d",
              st->wYear, st->wMonth, st->wDay, st->wHour, st->wMinute, st->wSecond,
-             rec->isControl ? L"對照組" : L"清理", rec->targetCount, rec->trimmedCount);
+             modeNames[rec->mode], rec->targetCount, rec->trimmedCount);
 
     const MemorySample* s[3] = { &rec->before, &rec->after, &rec->later };
     ULONGLONG values[5][3];
@@ -523,15 +522,53 @@ BOOL AppendExperimentLog(const ExperimentRecord* rec) {
     if (rec->readSamplesLater > 0) swprintf(cell, 64, L",%.2f", rec->readsLater);
     AppendText(line, 20480, cell);
 
+    // 碎片數據：各種大小的連續空間、最大連續區 (MB) 與碎片率 (%)；掃描失敗時留空
+    BOOL fragValid[3];
+    ULONGLONG fragBytes[3];
+    for (int i = 0; i < 3; i++) fragValid[i] = rec->frag[i].error == FRAG_OK;
+    for (int o = 0; o <= FRAG_ORDERS; o++) {
+        for (int i = 0; i < 3; i++) {
+            fragBytes[i] = 4096 * (o < FRAG_ORDERS ? rec->frag[i].contiguousFree[o] : rec->frag[i].longestRun);
+        }
+        AppendMB(line, 20480, fragBytes, fragValid);
+    }
+    for (int o = 0; o < FRAG_ORDERS; o++) {
+        for (int i = 0; i < 3; i++) {
+            double percent = fragValid[i] ? FragPercent(&rec->frag[i], o) : -1.0;
+            wcscpy(cell, L",");
+            if (percent >= 0.0) swprintf(cell, 64, L",%.2f", percent);
+            AppendText(line, 20480, cell);
+        }
+    }
+
+    for (int i = 0; i < 3; i++) {
+        AppendText(line, 20480, L",");
+        AppendText(line, 20480, FragErrorText(rec->frag[i].error));
+    }
+
     AppendText(line, 20480, L",\"");
+    // 同名行程合併為「名稱 x數量」
     for (int i = 0; i < rec->targetCount; i++) {
+        int copies = 0;
+        BOOL listed = FALSE;
+        for (int j = 0; j < rec->targetCount; j++) {
+            if (_wcsicmp(rec->targets[i].name, rec->targets[j].name) != 0) continue;
+            if (j < i) { listed = TRUE; break; }
+            copies++;
+        }
+        if (listed) continue;
+        if (wcslen(line) + MAX_PATH + 32 >= 20480) { // 保留空間給結尾，避免整列格式損壞
+            AppendText(line, 20480, L"; ...");
+            break;
+        }
         if (i > 0) AppendText(line, 20480, L"; ");
         AppendText(line, 20480, rec->targets[i].name);
+        if (copies > 1) {
+            swprintf(cell, 64, L" x%d", copies);
+            AppendText(line, 20480, cell);
+        }
     }
     AppendText(line, 20480, L"\"\r\n");
-
-    HANDLE hFile = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
 
     static char utf8[65536];
     static const WCHAR header[] =
@@ -541,13 +578,28 @@ BOOL AppendExperimentLog(const ExperimentRecord* rec) {
         L"待命MB_前,待命MB_後,待命MB_最終,"
         L"已修改MB_前,已修改MB_後,已修改MB_最終,"
         L"空閒MB_前,空閒MB_後,空閒MB_最終,"
-        L"硬分頁讀取每秒_前平均,硬分頁讀取每秒_後平均,目標行程\r\n";
+        L"硬分頁讀取每秒_前平均,硬分頁讀取每秒_後平均,"
+        L"連續64KB_MB_前,連續64KB_MB_後,連續64KB_MB_最終,"
+        L"連續256KB_MB_前,連續256KB_MB_後,連續256KB_MB_最終,"
+        L"連續1MB_MB_前,連續1MB_MB_後,連續1MB_MB_最終,"
+        L"連續2MB_MB_前,連續2MB_MB_後,連續2MB_MB_最終,"
+        L"最大連續區MB_前,最大連續區MB_後,最大連續區MB_最終,"
+        L"碎片率64KB_前,碎片率64KB_後,碎片率64KB_最終,"
+        L"碎片率256KB_前,碎片率256KB_後,碎片率256KB_最終,"
+        L"碎片率1MB_前,碎片率1MB_後,碎片率1MB_最終,"
+        L"碎片率2MB_前,碎片率2MB_後,碎片率2MB_最終,掃描狀態_前,掃描狀態_後,掃描狀態_最終,目標行程\r\n";
+
+    int headerBytes = WideCharToMultiByte(CP_UTF8, 0, header, -1, utf8, sizeof(utf8), NULL, NULL) - 1;
+    if (headerBytes <= 0 || !ArchiveOldLog(path, utf8, headerBytes, st)) return FALSE;
+
+    HANDLE hFile = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
+
     LARGE_INTEGER fileSize;
     BOOL ok = GetFileSizeEx(hFile, &fileSize);
     DWORD written;
     if (ok && fileSize.QuadPart == 0) {
-        int bytes = WideCharToMultiByte(CP_UTF8, 0, header, -1, utf8, sizeof(utf8), NULL, NULL) - 1;
-        ok = bytes > 0 && WriteFile(hFile, utf8, bytes, &written, NULL) && written == (DWORD)bytes;
+        ok = WriteFile(hFile, utf8, headerBytes, &written, NULL) && written == (DWORD)headerBytes;
     }
     if (ok) {
         int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), NULL, NULL) - 1;

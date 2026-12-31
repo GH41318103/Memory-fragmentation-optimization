@@ -2,6 +2,7 @@
 #define OPTIMIZER_H
 
 #include <windows.h>
+#include "fragmap.h"
 
 // 安全級別定義
 #define SAFETY_SAFE     0  // 綠色：安全可關閉 (一般使用者軟體)
@@ -16,7 +17,6 @@ typedef struct {
     WCHAR path[MAX_PATH];
     SIZE_T memoryUsage; // 記憶體使用量 (Byte)
     ULONGLONG createTime; // 行程建立時間，與 PID 一起識別行程 (0 = 無法取得)
-    DWORD idleSeconds;  // 已確認連續閒置的秒數
     int safety;         // 安全分類 (SAFETY_*)
     WCHAR runDuration[32]; // 上線時長文字
     WCHAR description[256]; // 行程功能與安全說明
@@ -48,17 +48,11 @@ void SampleMemoryCounters(MemoryCounters* counters);
 void CloseMemoryCounters();
 int GetProcessList(ProcessInfo* list, int maxCount);
 
-// 一鍵加速的清理條件 (可在編譯時以 -D 覆寫)
-#ifndef TRIM_MIN_IDLE_SECONDS
-#define TRIM_MIN_IDLE_SECONDS 60                   // 至少連續閒置的秒數
-#endif
-#ifndef TRIM_MIN_BYTES
-#define TRIM_MIN_BYTES ((SIZE_T)100 * 1024 * 1024) // 工作集至少 100 MB
-#endif
 #ifndef MEASURE_SECONDS
 #define MEASURE_SECONDS 30                         // 清理後持續測量的秒數
 #endif
-#define MAX_TRIM_TARGETS 64
+#define MAX_PROCESSES 1024
+#define MAX_TRIM_TARGETS MAX_PROCESSES
 
 typedef struct {
     DWORD pid;
@@ -73,24 +67,29 @@ typedef struct {
     MemoryCounters counters;
 } MemorySample;
 
+// 實驗模式；對照組執行相同的測量流程，但不做任何變更
+enum { EXP_TRIM, EXP_TRIM_CONTROL, EXP_PURGE, EXP_PURGE_CONTROL };
+#define EXP_IS_CONTROL(mode) ((mode) == EXP_TRIM_CONTROL || (mode) == EXP_PURGE_CONTROL)
+
 // 一次實驗的完整紀錄
 typedef struct {
     SYSTEMTIME startTime;
-    BOOL isControl;          // 對照組：選出相同條件的目標，但不清理
+    int mode;                // EXP_*
     int targetCount;
     int trimmedCount;
     TrimTarget targets[MAX_TRIM_TARGETS];
     MemorySample before;
     MemorySample after;
     MemorySample later;
+    FragSummary frag[3];     // 前、後、最終的碎片狀態
     int readSamplesBefore;   // 平均值採用的取樣數，0 代表沒有有效資料
     double readsBefore;      // 開始前的硬分頁讀取平均 (次/秒)
     int readSamplesLater;
     double readsLater;       // 開始後的硬分頁讀取平均 (次/秒)
 } ExperimentRecord;
 
-// 選出閒置的大型行程；foregroundName 為使用者正在使用的程式，所有同名行程都會排除
-int SelectTrimTargets(const ProcessInfo* list, int count, const WCHAR* foregroundName, TrimTarget* targets, int maxTargets);
+// 選出全部可清理的行程，只排除白名單、本程式與無法識別的系統行程
+int SelectTrimTargets(const ProcessInfo* list, int count, TrimTarget* targets, int maxTargets);
 int TrimWorkingSets(const TrimTarget* targets, int count); // 回傳成功清理的數量
 ULONGLONG GetTargetsWorkingSet(const TrimTarget* targets, int count);
 BOOL AppendExperimentLog(const ExperimentRecord* rec);     // 附加至執行檔旁的 experiment_log.csv

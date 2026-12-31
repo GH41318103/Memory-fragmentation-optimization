@@ -14,7 +14,9 @@
 #define TIMER_CLEAR_STATUS 1003
 
 // 背景執行緒完成後通知 UI 執行緒的自訂訊息
-#define WM_APP_OPTIMIZE_DONE (WM_APP + 1) // wParam: 成功清理的行程數
+#define WM_APP_OPTIMIZE_DONE (WM_APP + 1) // 清理或釋放完成，wParam: 是否成功, lParam: 失敗時的 NTSTATUS
+#define WM_APP_MAP_READY     (WM_APP + 3) // lParam: MapResult*，由接收端釋放
+#define WM_APP_FINAL_DONE    (WM_APP + 4) // 實驗的最終掃描完成
 #define WM_APP_CLOSE_DONE    (WM_APP + 2) // lParam: CloseRequest*，由接收端釋放
 
 // 視窗尺寸
@@ -70,9 +72,9 @@ float g_MemHistory[60] = {0};
 float g_PageHistory[60] = {0};
 float g_PageReadHistory[60] = {0}; // 硬分頁讀取 (次/秒)
 MemoryCounters g_Counters = {0};
-ProcessInfo g_AllProcesses[512] = {0};
+ProcessInfo g_AllProcesses[MAX_PROCESSES] = {0};
 int g_AllProcessCount = 0;
-ProcessInfo g_FilteredProcesses[512] = {0};
+ProcessInfo g_FilteredProcesses[MAX_PROCESSES] = {0};
 int g_FilteredProcessCount = 0;
 
 // 控制項狀態
@@ -82,17 +84,16 @@ int g_Filter = FILTER_ALL;
 int g_ScrollOffset = 0;
 BOOL g_IsOptimizing = FALSE; // 清理或測量進行中
 
-// 實驗狀態：清理執行緒執行期間只有該執行緒讀取 targets，UI 執行緒不修改
+// 實驗狀態：背景執行緒執行期間由該執行緒寫入 frag 與 trimmedCount，完成訊息送達前 UI 執行緒不讀取
 ExperimentRecord g_Exp = {0};
-BOOL g_ExpMeasuring = FALSE;     // 清理已完成，正在測量
+BOOL g_ExpMeasuring = FALSE;     // 變更已完成，正在測量
+BOOL g_ExpFinishing = FALSE;     // 正在進行最後一次碎片掃描
 ULONGLONG g_ExpDoneTick = 0;     // 清理完成的時間
 int g_ExpTicks = 0;              // 清理完成後經過的取樣次數
 double g_ExpReadSum = 0.0;       // 開始後的硬分頁讀取累計
 int g_ReadSampleCount = 0;       // 歷史資料中有效的硬分頁讀取取樣數
-DWORD g_LastForegroundPid = 0;   // 使用者最近使用的其他程式
-ULONGLONG g_AppStartTick = 0;
 BOOL g_IsClosing = FALSE;    // 是否有行程正在背景結束中
-WCHAR g_StatusMessage[256] = L"系統狀態：就緒。可在記憶體吃緊時清理閒置行程。";
+WCHAR g_StatusMessage[256] = L"系統狀態：就緒。可清理行程或釋放待命快取，並比較碎片變化。";
 COLORREF g_StatusColor = RGB(150, 150, 160);
 
 // 滑鼠互動狀態
@@ -103,6 +104,19 @@ int g_HoveredBtnRow = -1;    // 懸停結束按鈕的列索引
 BOOL g_OptimizeBtnHover = FALSE; // 一鍵優化按鈕懸停
 BOOL g_OptimizeBtnActive = FALSE;// 一鍵優化按鈕點擊中
 BOOL g_RefreshBtnHover = FALSE;  // 重新整理按鈕懸停
+
+// 右側檢視：行程清單或記憶體地圖
+enum { VIEW_PROCESSES, VIEW_MAP };
+int g_View = VIEW_PROCESSES;
+int g_HoveredView = -1;          // 懸停的檢視切換鈕
+int g_HoveredMapBtn = -1;        // 0: 掃描, 1: 釋放待命快取
+BOOL g_MapScanning = FALSE;      // 手動掃描進行中
+FragSummary g_MapSummary = { .error = FRAG_NOT_SCANNED };
+FragMap* g_Map = NULL;           // 最近一次成功掃描的地圖
+SYSTEMTIME g_MapTime = {0};
+DWORD* g_MapPixels = NULL;       // 地圖的像素快取，掃描或大小改變時重建
+int g_MapPixelsW = 0, g_MapPixelsH = 0;
+int g_MapUnit = 1;               // 每格代表的 2 MB 區塊數
 
 // 重複使用的雙緩衝
 HDC g_BackDC = NULL;
@@ -279,7 +293,7 @@ void RefreshData(HWND hwnd) {
     GetSystemMemoryStats(&g_Stats);
 
     // 載入行程清單
-    g_AllProcessCount = GetProcessList(g_AllProcesses, 512);
+    g_AllProcessCount = GetProcessList(g_AllProcesses, MAX_PROCESSES);
     SortProcessesByMemory(g_AllProcesses, g_AllProcessCount);
 
     // 套用篩選
@@ -458,10 +472,10 @@ void DrawCards(HDC hdcMem) {
         // 使用中 = 總量扣除待命、已修改與空閒
         ULONGLONG others = g_Counters.standbyBytes + g_Counters.modifiedBytes + g_Counters.freeBytes;
         const struct { const WCHAR* name; ULONGLONG bytes; COLORREF color; } parts[4] = {
-            { L"使用中", g_Stats.totalPhys > others ? g_Stats.totalPhys - others : 0, COLOR_ACCENT },
+            { L"使用中", g_Stats.totalPhys > others ? g_Stats.totalPhys - others : 0, COLOR_TEXT_SEC },
             { L"已修改", g_Counters.modifiedBytes, COLOR_CAUTION },
-            { L"待命", g_Counters.standbyBytes, COLOR_SAFE },
-            { L"空閒", g_Counters.freeBytes, COLOR_TEXT_SEC }
+            { L"待命", g_Counters.standbyBytes, COLOR_ACCENT },
+            { L"空閒", g_Counters.freeBytes, COLOR_SAFE }
         };
         int textX = bar3X;
         ULONGLONG sum = 0;
@@ -506,12 +520,12 @@ void DrawControls(HDC hdcMem) {
                       (g_OptimizeBtnActive ? COLOR_ACCENT_ACT : 
                       (g_OptimizeBtnHover ? COLOR_ACCENT_HOV : COLOR_ACCENT));
     DrawRoundedRect(hdcMem, optX, optY, optW, optH, Scale(21), Scale(21), btnFill, 0, 0);
-    WCHAR btnText[64] = L"清理閒置的大型行程";
+    WCHAR btnText[64] = L"清理全部行程";
     if (g_ExpMeasuring) {
         int elapsed = (int)((GetTickCount64() - g_ExpDoneTick) / 1000);
         swprintf(btnText, 64, L"測量中，剩餘 %d 秒", max(0, MEASURE_SECONDS - elapsed));
     } else if (g_IsOptimizing) {
-        wcscpy(btnText, L"正在清理...");
+        wcscpy(btnText, L"處理中...");
     }
     DrawTextHelper(hdcMem, btnText,
 
@@ -695,6 +709,190 @@ void DrawProcessList(HDC hdcMem) {
 
 }
 
+// 右上角檢視切換鈕的位置
+RECT ViewTabRect(int index) {
+    int w = Scale(100), gap = Scale(8);
+    int x = g_RightX + g_RightW - (w * 2 + gap) + index * (w + gap);
+    RECT r = {x, Scale(18), x + w, Scale(46)};
+    return r;
+}
+
+// 地圖檢視的兩個按鈕：掃描、釋放待命快取
+RECT MapButtonRect(int index) {
+    int gap = Scale(10);
+    int w = (g_ListW - gap) / 2;
+    int x = g_ListX + index * (w + gap);
+    RECT r = {x, g_OptY, x + w, g_OptY + g_OptH};
+    return r;
+}
+
+void DrawViewTabs(HDC hdc) {
+    const WCHAR* text[2] = { L"行程清單", L"記憶體地圖" };
+    for (int i = 0; i < 2; i++) {
+        RECT r = ViewTabRect(i);
+        BOOL active = (g_View == i);
+        DrawRoundedRect(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, Scale(6), Scale(6),
+                        active ? COLOR_ACCENT_BG : (g_HoveredView == i ? COLOR_LIST_HOVER : COLOR_BG),
+                        active ? COLOR_ACCENT : COLOR_CARD_BORDER, 1);
+        DrawTextHelper(hdc, text[i], r.left, r.top, r.right - r.left, r.bottom - r.top, g_FontNormal,
+                       active ? COLOR_TEXT_PRI : COLOR_TEXT_SEC, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+// 地圖用色：空閒、待命、行程與檔案、核心
+static const COLORREF g_MapColors[4] = { RGB(16, 185, 129), RGB(14, 116, 200), RGB(92, 92, 108), RGB(168, 60, 60) };
+#define COLOR_MAP_WHOLE RGB(200, 255, 110) // 完整空閒的 2 MB 區塊
+
+// 依可用空間選擇格子大小並產生像素；每格顏色為區塊內各類頁面的加權平均
+void BuildMapPixels(int width, int height) {
+    free(g_MapPixels);
+    g_MapPixels = NULL;
+    if (!g_Map || g_Map->blockCount == 0 || width < 16 || height < 16) return;
+    DWORD* pixels = malloc((size_t)width * height * sizeof(DWORD));
+    if (!pixels) return;
+
+    int cell = 0, cols = 0;
+    size_t cells = 0;
+    for (g_MapUnit = 1; cell == 0; g_MapUnit++) {
+        cells = (g_Map->blockCount + g_MapUnit - 1) / g_MapUnit;
+        for (int c = Scale(14); c >= 3; c--) {
+            cols = width / c;
+            if (cols > 0 && (cells + cols - 1) / cols * c <= (size_t)height) { cell = c; break; }
+        }
+        if (cell) break;
+    }
+
+    const DWORD background = RGB(18, 15, 15); // DIB 為 BGR 順序，等同 COLOR_BG
+    for (int i = 0; i < width * height; i++) pixels[i] = background;
+    int gap = cell >= 4 ? 1 : 0;
+    for (size_t n = 0; n < cells; n++) {
+        ULONG counts[4] = {0};
+        for (size_t b = n * g_MapUnit; b < (n + 1) * g_MapUnit && b < g_Map->blockCount; b++) {
+            counts[0] += g_Map->blocks[b].freePages;
+            counts[1] += g_Map->blocks[b].standbyPages;
+            counts[2] += g_Map->blocks[b].userPages;
+            counts[3] += g_Map->blocks[b].kernelPages;
+        }
+        ULONG total = counts[0] + counts[1] + counts[2] + counts[3];
+        ULONG r = 0, g = 0, bl = 0;
+        for (int k = 0; k < 4; k++) {
+            r += GetRValue(g_MapColors[k]) * counts[k];
+            g += GetGValue(g_MapColors[k]) * counts[k];
+            bl += GetBValue(g_MapColors[k]) * counts[k];
+        }
+        COLORREF color = counts[0] == total ? COLOR_MAP_WHOLE : RGB(r / total, g / total, bl / total);
+        DWORD pixel = (GetRValue(color) << 16) | (GetGValue(color) << 8) | GetBValue(color);
+        int x0 = (int)(n % cols) * cell, y0 = (int)(n / cols) * cell;
+        for (int y = y0; y < y0 + cell - gap; y++) {
+            for (int x = x0; x < x0 + cell - gap; x++) pixels[y * width + x] = pixel;
+        }
+    }
+    g_MapPixels = pixels;
+    g_MapPixelsW = width;
+    g_MapPixelsH = height;
+}
+
+void InvalidateMapPixels() {
+    free(g_MapPixels);
+    g_MapPixels = NULL;
+}
+
+// 繪製右側的記憶體地圖檢視
+void DrawMapView(HDC hdc) {
+    // 按鈕
+    BOOL busy = g_IsOptimizing || g_MapScanning;
+    WCHAR purgeText[64] = L"釋放待命快取";
+    if (g_ExpMeasuring) {
+        int elapsed = (int)((GetTickCount64() - g_ExpDoneTick) / 1000);
+        swprintf(purgeText, 64, L"測量中，剩餘 %d 秒", max(0, MEASURE_SECONDS - elapsed));
+    } else if (g_IsOptimizing) {
+        wcscpy(purgeText, L"處理中...");
+    }
+    const WCHAR* text[2] = { g_MapScanning ? L"掃描中..." : L"重新掃描", purgeText };
+    COLORREF accent[2] = { COLOR_ACCENT, COLOR_CAUTION };
+    for (int i = 0; i < 2; i++) {
+        RECT r = MapButtonRect(i);
+        BOOL hover = (g_HoveredMapBtn == i && !busy);
+        DrawRoundedRect(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, Scale(8), Scale(8),
+                        busy ? COLOR_CARD : (hover ? accent[i] : COLOR_BG), busy ? COLOR_CARD_BORDER : accent[i], 1);
+        DrawTextHelper(hdc, text[i], r.left, r.top, r.right - r.left, r.bottom - r.top, g_FontHeader,
+                       busy ? COLOR_TEXT_SEC : (hover ? (i ? RGB(0, 0, 0) : COLOR_TEXT_PRI) : accent[i]), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    int x = g_ListX, y = g_OptY + g_OptH + Scale(12), w = g_ListW;
+    if (g_MapSummary.error != FRAG_OK || !g_Map) {
+        WCHAR msg[160];
+        COLORREF color = COLOR_CAUTION;
+        switch (g_MapSummary.error) {
+            case FRAG_NO_PRIVILEGE: wcscpy(msg, L"無法掃描：需要以系統管理員身分執行。"); break;
+            case FRAG_MISMATCH:
+                swprintf(msg, 160, L"掃描結果與系統統計不符，不予顯示（空閒 %.0f / %.0f MB，待命 %.0f / %.0f MB）。",
+                         g_MapSummary.freePages / 256.0, g_MapSummary.kernelFree / 256.0,
+                         g_MapSummary.standbyPages / 256.0, g_MapSummary.kernelStandby / 256.0);
+                break;
+
+            case FRAG_NO_MEMORY: wcscpy(msg, L"可用記憶體不足，無法掃描。"); break;
+            case FRAG_UNSUPPORTED: swprintf(msg, 160, L"此 Windows 版本不支援 (NTSTATUS 0x%08lX)。", (ULONG)g_MapSummary.status); break;
+            default: wcscpy(msg, g_MapScanning ? L"正在掃描實體記憶體..." : L"尚未掃描。"); color = COLOR_TEXT_SEC;
+        }
+        DrawTextHelper(hdc, msg, x, y + Scale(20), w, Scale(24), g_FontNormal, color, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    // 各種大小的連續空間
+    const FragSummary* s = &g_MapSummary;
+    const double MB = 256.0; // 每 MB 的頁數
+    const WCHAR* heads[4] = { L"連續區塊大小", L"目前連續空間", L"釋放待命後上限", L"碎片率" };
+    const WCHAR* sizes[FRAG_ORDERS] = { L"64 KB", L"256 KB", L"1 MB", L"2 MB" };
+    int colW = w / 4, rowH = Scale(18);
+    WCHAR buf[160];
+    for (int c = 0; c < 4; c++) DrawTextHelper(hdc, heads[c], x + c * colW, y, colW, rowH, g_FontSmall, COLOR_TEXT_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (int o = 0; o < FRAG_ORDERS; o++) {
+        int rowY = y + (o + 1) * rowH;
+        double percent = FragPercent(s, o);
+        DrawTextHelper(hdc, sizes[o], x, rowY, colW, rowH, g_FontNormal, COLOR_TEXT_PRI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        swprintf(buf, 160, L"%.1f MB", s->contiguousFree[o] / MB);
+        DrawTextHelper(hdc, buf, x + colW, rowY, colW, rowH, g_FontNormal, COLOR_SAFE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        swprintf(buf, 160, L"%.1f MB", s->contiguousAvail[o] / MB);
+        DrawTextHelper(hdc, buf, x + colW * 2, rowY, colW, rowH, g_FontNormal, COLOR_ACCENT_HOV, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (percent >= 0.0) swprintf(buf, 160, L"%.1f%%", percent);
+        else wcscpy(buf, L"--");
+        DrawTextHelper(hdc, buf, x + colW * 3, rowY, colW, rowH, g_FontNormal, COLOR_TEXT_PRI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += rowH * (FRAG_ORDERS + 1) + Scale(6);
+    int mapY = y + rowH * 2 + Scale(4);
+    int mapH = g_StatusY - Scale(8) - mapY;
+    if (!g_MapPixels || g_MapPixelsW != w || g_MapPixelsH != mapH) BuildMapPixels(w, mapH);
+
+    swprintf(buf, 160, L"空閒 %.0f MB，最大連續區 %.1f MB。每格 %d MB，掃描於 %02d:%02d:%02d", s->freePages / MB, s->longestRun / MB,
+             g_MapUnit * 2, g_MapTime.wHour, g_MapTime.wMinute, g_MapTime.wSecond);
+    DrawTextHelper(hdc, buf, x, y, w, rowH, g_FontNormal, COLOR_TEXT_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 圖例
+    const WCHAR* legend[5] = { L"完整空閒", L"空閒", L"待命", L"行程/檔案", L"核心" };
+    int legendX = x;
+    for (int i = 0; i < 5; i++) {
+        RECT box = {legendX, y + rowH + Scale(5), legendX + Scale(9), y + rowH + Scale(14)};
+        HBRUSH hBrush = CreateSolidBrush(i == 0 ? COLOR_MAP_WHOLE : g_MapColors[i - 1]);
+        FillRect(hdc, &box, hBrush);
+        DeleteObject(hBrush);
+        SIZE size;
+        DrawTextHelper(hdc, legend[i], legendX + Scale(13), y + rowH, Scale(80), rowH, g_FontSmall, COLOR_TEXT_SEC, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        GetTextExtentPoint32W(hdc, legend[i], (int)wcslen(legend[i]), &size);
+        legendX += Scale(13) + size.cx + Scale(14);
+    }
+
+    if (g_MapPixels) {
+        BITMAPINFO bmi = {0};
+        bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -mapH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        SetDIBitsToDevice(hdc, x, mapY, w, mapH, 0, 0, 0, mapH, g_MapPixels, &bmi, DIB_RGB_COLORS);
+    }
+}
+
 // 釋放雙緩衝
 void FreeBackBuffer() {
     if (!g_BackDC) return;
@@ -749,11 +947,17 @@ void OnPaint(HWND hwnd, HDC hdc, const RECT* dirty) {
         DrawTextHelper(g_BackDC, L"管理員模式運行", Scale(20), Scale(15), Scale(600), Scale(30), g_FontTitle, COLOR_TEXT_PRI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     if (RectVisible(g_BackDC, &cardsRect)) DrawCards(g_BackDC);
-    if (RectVisible(g_BackDC, &controlsRect)) DrawControls(g_BackDC);
+    if (RectVisible(g_BackDC, &titleRect)) DrawViewTabs(g_BackDC);
+    RECT mapRect = {g_RightX, g_CardY, client.right, g_StatusY};
+    if (g_View == VIEW_MAP) {
+        if (RectVisible(g_BackDC, &mapRect)) DrawMapView(g_BackDC);
+    } else if (RectVisible(g_BackDC, &controlsRect)) {
+        DrawControls(g_BackDC);
+    }
     if (RectVisible(g_BackDC, &statusRect)) {
         DrawTextHelper(g_BackDC, g_StatusMessage, g_Padding, g_StatusY, g_AvailableW, Scale(18), g_FontNormal, g_StatusColor, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    if (RectVisible(g_BackDC, &listRect)) DrawProcessList(g_BackDC);
+    if (g_View == VIEW_PROCESSES && RectVisible(g_BackDC, &listRect)) DrawProcessList(g_BackDC);
 
     RestoreDC(g_BackDC, savedDC);
     BitBlt(hdc, area.left, area.top, area.right - area.left, area.bottom - area.top, g_BackDC, area.left, area.top, SRCCOPY);
@@ -783,10 +987,70 @@ void SetStatus(HWND hwnd, COLORREF color, UINT clearAfterMs, const WCHAR* text) 
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-// 背景清理執行緒：結果以訊息交給 UI 執行緒
-DWORD WINAPI OptimizeThreadFunc(LPVOID lpParam) {
-    int trimmed = TrimWorkingSets(g_Exp.targets, g_Exp.targetCount);
-    PostMessageW((HWND)lpParam, WM_APP_OPTIMIZE_DONE, (WPARAM)trimmed, 0);
+// 背景掃描的結果
+typedef struct {
+    FragSummary summary;
+    FragMap* map;
+} MapResult;
+
+// 掃描並把地圖交給 UI 執行緒；只能在背景執行緒呼叫
+void ScanAndPost(HWND hwnd, FragSummary* summary) {
+    MapResult* result = calloc(1, sizeof(MapResult));
+    FragScan(summary, result ? &result->map : NULL);
+    if (!result) return;
+    result->summary = *summary;
+    if (!PostMessageW(hwnd, WM_APP_MAP_READY, 0, (LPARAM)result)) {
+        free(result->map);
+        free(result);
+    }
+}
+
+DWORD WINAPI MapScanThreadFunc(LPVOID lpParam) {
+    FragSummary summary;
+    ScanAndPost((HWND)lpParam, &summary);
+    return 0;
+}
+
+BOOL StartBackground(HWND hwnd, LPTHREAD_START_ROUTINE func) {
+    HANDLE hThread = CreateThread(NULL, 0, func, hwnd, 0, NULL);
+    if (!hThread) return FALSE;
+    CloseHandle(hThread);
+    return TRUE;
+}
+
+void StartMapScan(HWND hwnd) {
+    if (g_MapScanning || g_IsOptimizing) return;
+    g_MapScanning = StartBackground(hwnd, MapScanThreadFunc);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+// 切換右側檢視；第一次進入地圖時自動掃描
+void SwitchView(HWND hwnd, int view) {
+    if (g_View == view) return;
+    g_View = view;
+    g_HoveredTab = g_HoveredRow = g_HoveredBtnRow = g_HoveredMapBtn = -1;
+    g_HoveredBtn = g_OptimizeBtnHover = g_OptimizeBtnActive = g_RefreshBtnHover = FALSE;
+    ShowWindow(g_hSearchEdit, view == VIEW_PROCESSES ? SW_SHOW : SW_HIDE);
+    if (view == VIEW_MAP && g_MapSummary.error == FRAG_NOT_SCANNED) StartMapScan(hwnd);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+// 實驗的背景工作：掃描、執行變更、再掃描
+DWORD WINAPI ExperimentThreadFunc(LPVOID lpParam) {
+    HWND hwnd = (HWND)lpParam;
+    LONG status = 0;
+    BOOL ok = TRUE;
+    ScanAndPost(hwnd, &g_Exp.frag[0]);
+    if (g_Exp.mode == EXP_TRIM) g_Exp.trimmedCount = TrimWorkingSets(g_Exp.targets, g_Exp.targetCount);
+    else if (g_Exp.mode == EXP_PURGE) ok = FragPurgeStandby(&status);
+    if (ok) ScanAndPost(hwnd, &g_Exp.frag[1]);
+    PostMessageW(hwnd, WM_APP_OPTIMIZE_DONE, (WPARAM)ok, (LPARAM)status);
+    return 0;
+}
+
+DWORD WINAPI FinalScanThreadFunc(LPVOID lpParam) {
+    ScanAndPost((HWND)lpParam, &g_Exp.frag[2]);
+    PostMessageW((HWND)lpParam, WM_APP_FINAL_DONE, 0, 0);
     return 0;
 }
 
@@ -799,38 +1063,21 @@ void TakeMemorySample(MemorySample* sample) {
     sample->counters = g_Counters;
 }
 
-void BeginMeasuring(int trimmedCount) {
-    g_Exp.trimmedCount = trimmedCount;
-    g_ExpDoneTick = GetTickCount64();
-    g_ExpTicks = 0;
-    g_ExpMeasuring = TRUE;
-}
-
-// 開始一次實驗；對照組以相同條件選出目標並測量，但不清理
-void StartExperiment(HWND hwnd, BOOL isControl) {
-    if (g_IsOptimizing) return;
-    RefreshData(hwnd); // 更新閒置時間與記憶體用量
-
-    // 按下按鈕時前景是本程式，因此使用先前記錄的前景程式
-    WCHAR foregroundName[MAX_PATH] = L"";
-    for (int i = 0; i < g_AllProcessCount; i++) {
-        if (g_AllProcesses[i].pid == g_LastForegroundPid) {
-            lstrcpynW(foregroundName, g_AllProcesses[i].name, MAX_PATH);
-            break;
-        }
-    }
+// 開始一次實驗 (EXP_*)；對照組執行相同的測量，但不做任何變更
+void StartExperiment(HWND hwnd, int mode) {
+    if (g_IsOptimizing || g_MapScanning) return;
 
     ZeroMemory(&g_Exp, sizeof(g_Exp));
-    g_Exp.isControl = isControl;
-    g_Exp.targetCount = SelectTrimTargets(g_AllProcesses, g_AllProcessCount, foregroundName, g_Exp.targets, MAX_TRIM_TARGETS);
-    if (g_Exp.targetCount == 0) {
-        WCHAR msg[256];
-        BOOL observing = (GetTickCount64() - g_AppStartTick < (TRIM_MIN_IDLE_SECONDS + 10) * 1000ULL);
-        swprintf(msg, 256, observing ? L"還在觀察哪些行程閒置，請在程式啟動約 %d 秒後再試。"
-                                     : L"沒有需要清理的行程：找不到閒置 %d 秒以上的大型應用程式。",
-                 observing ? TRIM_MIN_IDLE_SECONDS + 10 : TRIM_MIN_IDLE_SECONDS);
-        SetStatus(hwnd, COLOR_ACCENT, 6000, msg);
-        return;
+    g_Exp.mode = mode;
+    for (int i = 0; i < 3; i++) g_Exp.frag[i].error = FRAG_NOT_SCANNED;
+
+    if (mode == EXP_TRIM || mode == EXP_TRIM_CONTROL) {
+        RefreshData(hwnd); // 取得最新的行程清單
+        g_Exp.targetCount = SelectTrimTargets(g_AllProcesses, g_AllProcessCount, g_Exp.targets, MAX_TRIM_TARGETS);
+        if (g_Exp.targetCount == 0) {
+            SetStatus(hwnd, COLOR_ACCENT, 6000, L"沒有可清理的行程。");
+            return;
+        }
     }
 
     GetLocalTime(&g_Exp.startTime);
@@ -842,74 +1089,146 @@ void StartExperiment(HWND hwnd, BOOL isControl) {
     g_Exp.readsBefore = samples > 0 ? sum / samples : 0.0;
     g_ExpReadSum = 0.0;
     g_ExpMeasuring = FALSE;
-    g_IsOptimizing = TRUE;
+    g_ExpFinishing = FALSE;
 
-    if (isControl) {
-        BeginMeasuring(0);
-        SetStatus(hwnd, COLOR_ACCENT_HOV, 0, L"對照組測量中：不清理任何行程，只記錄數據...");
-        return;
-    }
-    SetStatus(hwnd, COLOR_ACCENT_HOV, 0, L"正在清理閒置的大型行程...");
-    HANDLE hThread = CreateThread(NULL, 0, OptimizeThreadFunc, hwnd, 0, NULL);
-    if (hThread) {
-        CloseHandle(hThread);
-    } else {
-        g_IsOptimizing = FALSE;
-        SetStatus(hwnd, COLOR_CRITICAL, 5000, L"無法啟動背景工作，清理未執行。");
-    }
+    static const WCHAR* starting[] = {
+        L"正在清理全部行程...", L"對照組測量中：不清理任何行程，只記錄數據...",
+        L"正在釋放待命快取...", L"對照組測量中：不釋放快取，只記錄數據..."
+    };
+    g_IsOptimizing = StartBackground(hwnd, ExperimentThreadFunc);
+    if (g_IsOptimizing) SetStatus(hwnd, COLOR_ACCENT_HOV, 0, starting[mode]);
+    else SetStatus(hwnd, COLOR_CRITICAL, 5000, L"無法啟動背景工作，未執行任何變更。");
 }
 
-// 每秒取樣後呼叫：記錄「後」與「最終」數據，完成時寫入 CSV
+// 背景的變更與掃描已完成，開始測量
+void OnExperimentApplied(HWND hwnd, BOOL ok, LONG status) {
+    if (!ok) {
+        g_IsOptimizing = FALSE;
+        WCHAR msg[256];
+        if (status == (LONG)0xC0000061) wcscpy(msg, L"無法釋放待命快取：需要以系統管理員身分執行。");
+        else swprintf(msg, 256, L"無法釋放待命快取 (NTSTATUS 0x%08lX)。", (ULONG)status);
+        SetStatus(hwnd, COLOR_CRITICAL, 8000, msg);
+        return;
+    }
+    g_ExpDoneTick = GetTickCount64();
+    g_ExpTicks = 0;
+    g_ExpMeasuring = TRUE;
+}
+
+// 所有數據都已齊全：寫入 CSV 並顯示摘要
+void FinishExperiment(HWND hwnd) {
+    WCHAR msg[256];
+    const double MB = 1024.0 * 1024.0;
+    const FragSummary* f = g_Exp.frag;
+    g_ExpFinishing = FALSE;
+    g_IsOptimizing = FALSE;
+
+    if (!AppendExperimentLog(&g_Exp)) {
+        SetStatus(hwnd, COLOR_CRITICAL, 10000, L"測量完成，但無法寫入 experiment_log.csv。若檔案正在 Excel 中開啟，請先關閉再重做。");
+    } else {
+        const WCHAR* name = EXP_IS_CONTROL(g_Exp.mode) ? L"對照組" : (g_Exp.mode == EXP_PURGE ? L"釋放待命" : L"清理");
+        if (f[0].error == FRAG_OK && f[1].error == FRAG_OK && f[2].error == FRAG_OK) {
+            // 每 MB 為 256 頁
+            swprintf(msg, 256, L"%ls完成（前→後→%d 秒後）：64 KB 連續空間 %.0f→%.0f→%.0f MB，2 MB %.0f→%.0f→%.0f MB。已存入 CSV",
+                     name, MEASURE_SECONDS, f[0].contiguousFree[0] / 256.0, f[1].contiguousFree[0] / 256.0, f[2].contiguousFree[0] / 256.0,
+                     f[0].contiguousFree[3] / 256.0, f[1].contiguousFree[3] / 256.0, f[2].contiguousFree[3] / 256.0);
+        } else {
+            swprintf(msg, 256, L"%ls完成：可用記憶體 %+.0f MB，硬分頁讀取 %.1f → %.1f 次/秒。已存入 CSV（無碎片數據）",
+                     name, ((double)g_Exp.later.availBytes - (double)g_Exp.before.availBytes) / MB, g_Exp.readsBefore, g_Exp.readsLater);
+        }
+        SetStatus(hwnd, COLOR_SAFE, 20000, msg);
+    }
+    RefreshData(hwnd);
+}
+
+// 每秒取樣後呼叫：記錄「後」與「最終」數據
 void UpdateExperiment(HWND hwnd) {
-    if (!g_IsOptimizing) return;
+    if (!g_IsOptimizing || g_ExpFinishing) return;
     if (g_Counters.pageReadsValid) {
         g_ExpReadSum += g_Counters.pageReadsPerSec;
         g_Exp.readSamplesLater++;
     }
     if (!g_ExpMeasuring) return;
 
-    WCHAR msg[256];
-    const double MB = 1024.0 * 1024.0;
     g_ExpTicks++;
     if (g_ExpTicks == 1) {
         TakeMemorySample(&g_Exp.after);
-        if (!g_Exp.isControl) {
-            swprintf(msg, 256, L"已清理 %d 個閒置行程，工作集減少 %.0f MB。正在觀察 %d 秒內的變化...", g_Exp.trimmedCount,
-                     ((double)g_Exp.before.targetBytes - (double)g_Exp.after.targetBytes) / MB, MEASURE_SECONDS);
+        WCHAR msg[256];
+        if (g_Exp.mode == EXP_TRIM) {
+            swprintf(msg, 256, L"已清理 %d / %d 個行程，工作集減少 %.0f MB。正在觀察 %d 秒內的變化...", g_Exp.trimmedCount, g_Exp.targetCount,
+                     ((double)g_Exp.before.targetBytes - (double)g_Exp.after.targetBytes) / (1024.0 * 1024.0), MEASURE_SECONDS);
+            SetStatus(hwnd, COLOR_ACCENT_HOV, 0, msg);
+        } else if (g_Exp.mode == EXP_PURGE) {
+            swprintf(msg, 256, L"已釋放待命快取。正在觀察 %d 秒內的變化...", MEASURE_SECONDS);
             SetStatus(hwnd, COLOR_ACCENT_HOV, 0, msg);
         }
     }
-    InvalidateArea(hwnd, g_OptX, g_OptY, g_OptW, g_OptH); // 更新倒數
+    InvalidateArea(hwnd, g_RightX, g_OptY, g_RightW, g_OptH); // 更新倒數
     if (GetTickCount64() - g_ExpDoneTick < MEASURE_SECONDS * 1000ULL) return;
 
     TakeMemorySample(&g_Exp.later);
     if (g_Exp.readSamplesLater > 0) g_Exp.readsLater = g_ExpReadSum / g_Exp.readSamplesLater;
     g_ExpMeasuring = FALSE;
-    g_IsOptimizing = FALSE;
-
-    if (AppendExperimentLog(&g_Exp)) {
-        swprintf(msg, 256, L"%ls完成：可用記憶體 %+.0f MB，目標工作集 %+.0f MB，硬分頁讀取 %.1f → %.1f 次/秒。已存入 experiment_log.csv",
-                 g_Exp.isControl ? L"對照組" : L"清理",
-                 ((double)g_Exp.later.availBytes - (double)g_Exp.before.availBytes) / MB,
-                 ((double)g_Exp.later.targetBytes - (double)g_Exp.before.targetBytes) / MB,
-                 g_Exp.readsBefore, g_Exp.readsLater);
-        SetStatus(hwnd, COLOR_SAFE, 15000, msg);
-    } else {
-        SetStatus(hwnd, COLOR_CRITICAL, 10000, L"測量完成，但無法寫入 experiment_log.csv。若檔案正在 Excel 中開啟，請先關閉再重做。");
-    }
-    RefreshData(hwnd);
+    g_ExpFinishing = TRUE;
+    if (!StartBackground(hwnd, FinalScanThreadFunc)) FinishExperiment(hwnd);
 }
 
-// 在一鍵加速按鈕上按右鍵：對照組
-void ShowExperimentMenu(HWND hwnd, int x, int y) {
+// 清理全部行程前的確認
+void ConfirmTrimAll(HWND hwnd) {
+    if (g_IsOptimizing || g_MapScanning) return;
+    if (MessageBoxW(hwnd, L"即將清理全部行程的工作集，包含使用中的程式與系統服務。白名單中的程式不會處理。\n\n"
+                          L"• 不會關閉程式，也不會遺失資料。\n"
+                          L"• 所有程式接下來可能短暫卡頓，並增加磁碟讀寫。\n"
+                          L"• 清出的頁面多半會先進入待命，還要釋放待命快取才會變成空閒。\n\n要繼續嗎？",
+                    L"清理全部行程", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+        StartExperiment(hwnd, EXP_TRIM);
+    }
+}
+
+// 釋放待命快取前的確認
+void ConfirmPurge(HWND hwnd) {
+    if (g_IsOptimizing || g_MapScanning) return;
+    WCHAR msg[512], amount[64] = L"目前的檔案快取";
+    if (g_Counters.compositionValid) swprintf(amount, 64, L"約 %.1f GB 的檔案快取", (double)g_Counters.standbyBytes / (1024.0 * 1024.0 * 1024.0));
+    swprintf(msg, 512, L"即將釋放%ls，以增加連續的空閒記憶體。\n\n"
+                       L"• 不會關閉程式，也不會遺失資料。\n"
+                       L"• 之後重新開啟程式或檔案時，需要從磁碟重新讀取，可能暫時變慢。\n"
+                       L"• 待命記憶體本來就能隨時回收，釋放後電腦不一定會變快。\n\n要繼續嗎？", amount);
+    if (MessageBoxW(hwnd, msg, L"釋放待命快取", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) StartExperiment(hwnd, EXP_PURGE);
+}
+
+// 在按鈕上按右鍵：以相同流程執行對照組
+void ShowExperimentMenu(HWND hwnd, int x, int y, int controlMode) {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
-    AppendMenuW(hMenu, MF_STRING | (g_IsOptimizing ? MF_GRAYED : 0), 1, L"執行對照組測量（不清理）");
+    AppendMenuW(hMenu, MF_STRING | (g_IsOptimizing || g_MapScanning ? MF_GRAYED : 0), 1,
+                controlMode == EXP_PURGE_CONTROL ? L"執行對照組測量（不釋放）" : L"執行對照組測量（不清理）");
     POINT pt = {x, y};
     ClientToScreen(hwnd, &pt);
     int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
     DestroyMenu(hMenu);
-    if (cmd == 1) StartExperiment(hwnd, TRUE);
+    if (cmd == 1) StartExperiment(hwnd, controlMode);
+}
+
+// 收到新的掃描結果
+void OnMapReady(HWND hwnd, MapResult* result) {
+    free(g_Map);
+    g_Map = result->map;
+    g_MapSummary = result->summary;
+    GetLocalTime(&g_MapTime);
+    InvalidateMapPixels();
+    free(result);
+    if (g_View == VIEW_MAP) InvalidateRect(hwnd, NULL, FALSE);
+}
+
+// 依座標找出檢視切換鈕或地圖按鈕，找不到時回傳 -1
+int HitTest2(RECT (*rectOf)(int), int x, int y) {
+    POINT pt = {x, y};
+    for (int i = 0; i < 2; i++) {
+        RECT r = rectOf(i);
+        if (PtInRect(&r, pt)) return i;
+    }
+    return -1;
 }
 
 // 結束行程的背景工作
@@ -1033,7 +1352,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     switch (message) {
         case WM_CREATE: {
             g_Dpi = GetDpiForWindow(hwnd);
-            g_AppStartTick = GetTickCount64();
             UpdateFonts(hwnd);
 
             // 建立標準搜尋輸入方塊 (Edit Control)
@@ -1118,7 +1436,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_APP_OPTIMIZE_DONE: {
-            BeginMeasuring((int)wParam); // 後續由每秒計時器記錄數據
+            OnExperimentApplied(hwnd, (BOOL)wParam, (LONG)lParam); // 後續由每秒計時器記錄數據
+            return 0;
+        }
+
+        case WM_APP_FINAL_DONE: {
+            FinishExperiment(hwnd);
+            return 0;
+        }
+
+        case WM_APP_MAP_READY: {
+            // 實驗期間的掃描不會與手動掃描同時進行，因此可直接清除旗標
+            g_MapScanning = FALSE;
+            OnMapReady(hwnd, (MapResult*)lParam);
             return 0;
         }
 
@@ -1158,11 +1488,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 if (!g_Counters.pageReadsValid) g_ReadSampleCount = 0;
                 else if (g_ReadSampleCount < 60) g_ReadSampleCount++;
 
-                // 記住使用者正在使用的程式，清理時排除
-                DWORD foregroundPid = 0;
-                GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
-                if (foregroundPid != 0 && foregroundPid != GetCurrentProcessId()) g_LastForegroundPid = foregroundPid;
-
                 UpdateExperiment(hwnd);
                 
                 // 只重繪左側卡片區
@@ -1178,7 +1503,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             else if (wParam == TIMER_CLEAR_STATUS) {
                 // 清除狀態訊息，還原成預設提示
                 KillTimer(hwnd, TIMER_CLEAR_STATUS);
-                wcscpy(g_StatusMessage, L"系統狀態：就緒。可在記憶體吃緊時清理閒置行程。");
+                wcscpy(g_StatusMessage, L"系統狀態：就緒。可清理行程或釋放待命快取，並比較碎片變化。");
                 g_StatusColor = COLOR_TEXT_SEC;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -1206,6 +1531,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
+
+            // 檢視切換鈕
+            int hoverView = HitTest2(ViewTabRect, x, y);
+            if (hoverView != g_HoveredView) {
+                g_HoveredView = hoverView;
+                InvalidateArea(hwnd, g_RightX, 0, g_RightW, g_CardY);
+            }
+            if (g_View == VIEW_MAP) {
+                int hoverBtn = HitTest2(MapButtonRect, x, y);
+                if (hoverBtn != g_HoveredMapBtn) {
+                    g_HoveredMapBtn = hoverBtn;
+                    InvalidateArea(hwnd, g_RightX, g_OptY, g_RightW, g_OptH);
+                }
+                TRACKMOUSEEVENT track = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&track);
+                return 0;
+            }
 
             // 1. 偵測一鍵加速按鈕
             BOOL inOpt = (x >= g_OptX && x <= g_OptX + g_OptW && y >= g_OptY && y <= g_OptY + g_OptH);
@@ -1326,6 +1668,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_HoveredBtnRow = -1;
             g_OptimizeBtnHover = FALSE;
             g_RefreshBtnHover = FALSE;
+            g_HoveredView = -1;
+            g_HoveredMapBtn = -1;
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -1334,7 +1678,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
 
-            // 1. 按下一鍵優化 (平移 70px 至 Y: 240)
+            int viewTab = HitTest2(ViewTabRect, x, y);
+            if (viewTab != -1) {
+                SwitchView(hwnd, viewTab);
+                return 0;
+            }
+            if (g_View == VIEW_MAP) return 0; // 地圖按鈕在放開時觸發
+
+            // 1. 按下一鍵優化
             if (g_OptimizeBtnHover && !g_IsOptimizing) {
                 g_OptimizeBtnActive = TRUE;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -1385,12 +1736,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_LBUTTONUP: {
+            if (g_View == VIEW_MAP) {
+                int button = HitTest2(MapButtonRect, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                if (button == 0) StartMapScan(hwnd);
+                else if (button == 1) ConfirmPurge(hwnd);
+                return 0;
+            }
+
             // 1. 放開一鍵加速按鈕
             if (g_OptimizeBtnActive) {
                 g_OptimizeBtnActive = FALSE;
                 if (g_OptimizeBtnHover) {
-                    StartExperiment(hwnd, FALSE);
                     InvalidateRect(hwnd, NULL, FALSE);
+                    ConfirmTrimAll(hwnd);
                 } else {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
@@ -1421,12 +1779,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_RBUTTONUP: {
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
-            if (x >= g_OptX && x <= g_OptX + g_OptW && y >= g_OptY && y <= g_OptY + g_OptH) ShowExperimentMenu(hwnd, x, y);
+            if (g_View == VIEW_MAP) {
+                if (HitTest2(MapButtonRect, x, y) == 1) ShowExperimentMenu(hwnd, x, y, EXP_PURGE_CONTROL);
+                return 0;
+            }
+            if (x >= g_OptX && x <= g_OptX + g_OptW && y >= g_OptY && y <= g_OptY + g_OptH) ShowExperimentMenu(hwnd, x, y, EXP_TRIM_CONTROL);
             else ShowWhitelistMenu(hwnd, x, y);
             return 0;
         }
 
         case WM_MOUSEWHEEL: {
+            if (g_View == VIEW_MAP) return 0;
             int zDelta = GET_WHEEL_DELTA_WPARAM(wParam);
             int listH = g_ListH > 0 ? g_ListH : Scale(315);
             int rowH = g_RowH > 0 ? g_RowH : Scale(45);
@@ -1459,6 +1822,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY: {
             FreeBackBuffer();
+            InvalidateMapPixels();
+            free(g_Map);
+            g_Map = NULL;
 
             // 清理 GDI 字型資源
             if (g_FontTitle) DeleteObject(g_FontTitle);
@@ -1526,7 +1892,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     // 建立主視窗
     HWND hwnd = CreateWindowExW(
-        0, L"AntigravityMemoryOptimizerClass", L"記憶體防護與優化",
+        0, L"AntigravityMemoryOptimizerClass", L"記憶體碎片分析與優化",
         windowStyle, posX, posY, // 👈 將原來的 CW_USEDEFAULT 替換為置中座標
         winWidth, winHeight,
         NULL, NULL, hInstance, NULL
